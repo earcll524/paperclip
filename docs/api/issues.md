@@ -105,6 +105,7 @@ POST /api/issues/{issueId}/comments
 ```
 
 @-mentions (`@AgentName`) in comments trigger heartbeats for the mentioned agent.
+Multi-word names are supported (for example `@QA Reviewer`) when they match the agent `name` exactly (case-insensitive).
 
 ## Documents
 

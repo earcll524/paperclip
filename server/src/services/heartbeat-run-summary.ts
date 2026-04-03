@@ -31,5 +31,28 @@ export function summarizeHeartbeatRunResultJson(
     }
   }
 
+  const continuity =
+    resultJson.continuity && typeof resultJson.continuity === "object" && !Array.isArray(resultJson.continuity)
+      ? (resultJson.continuity as Record<string, unknown>)
+      : null;
+  const continuityStatus = continuity && typeof continuity.status === "string" ? continuity.status : null;
+  if (continuity && continuityStatus) {
+    summary.continuity = {
+      status: continuityStatus,
+      explicitIssueId: typeof continuity.explicitIssueId === "string" ? continuity.explicitIssueId : null,
+      assignedOpenIssueCount:
+        typeof continuity.assignedOpenIssueCount === "number" ? continuity.assignedOpenIssueCount : 0,
+      assignedOpenIssueIds: Array.isArray(continuity.assignedOpenIssueIds)
+        ? continuity.assignedOpenIssueIds.filter((value) => typeof value === "string").slice(0, 10)
+        : [],
+      boardMutationDetected: continuity.boardMutationDetected === true,
+      hadExplicitIssueContext: continuity.hadExplicitIssueContext === true,
+      operatorMode: continuity.operatorMode === true,
+      recentNoMutationCount:
+        typeof continuity.recentNoMutationCount === "number" ? continuity.recentNoMutationCount : 0,
+      repeatedWithinLookback: continuity.repeatedWithinLookback === true,
+    };
+  }
+
   return Object.keys(summary).length > 0 ? summary : null;
 }

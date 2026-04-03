@@ -8,10 +8,11 @@ import {
   asBoolean,
   asNumber,
   asStringArray,
-  parseObject,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
+  normalizeAdapterEnvBindings,
+  parseObject,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import path from "node:path";
@@ -73,11 +74,7 @@ export async function testEnvironment(
     });
   }
 
-  const envConfig = parseObject(config.env);
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
-  }
+  const env = normalizeAdapterEnvBindings(config.env);
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   try {
     await ensureCommandResolvable(command, cwd, runtimeEnv);

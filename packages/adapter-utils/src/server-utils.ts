@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -42,6 +43,10 @@ export interface PaperclipSkillEntry {
   source: string;
 }
 
+export type PaperclipApiKeyMode = "prefer_run_jwt" | "prefer_explicit";
+
+type AdapterLogFn = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+
 function normalizePathSlashes(value: string): string {
   return value.replaceAll("\\", "/");
 }
@@ -55,6 +60,14 @@ export function parseObject(value: unknown): Record<string, unknown> {
     return {};
   }
   return value as Record<string, unknown>;
+}
+
+function readAdapterEnvBindingValue(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.type !== "plain") return null;
+  return typeof record.value === "string" ? record.value : null;
 }
 
 export function asString(value: unknown, fallback: string): string {
@@ -148,6 +161,160 @@ export function buildPaperclipEnv(agent: { id: string; companyId: string }): Rec
   const apiUrl = process.env.PAPERCLIP_API_URL ?? `http://${runtimeHost}:${runtimePort}`;
   vars.PAPERCLIP_API_URL = apiUrl;
   return vars;
+}
+
+export function resolveAdapterEnvString(value: unknown): string {
+  return readAdapterEnvBindingValue(value) ?? "";
+}
+
+export function normalizeAdapterEnvBindings(value: unknown): Record<string, string> {
+  const record = parseObject(value);
+  const normalized: Record<string, string> = {};
+  for (const [key, rawValue] of Object.entries(record)) {
+    const resolvedValue = readAdapterEnvBindingValue(rawValue);
+    if (resolvedValue === null) continue;
+    normalized[key] = resolvedValue;
+  }
+  return normalized;
+}
+
+export function buildExplicitPaperclipResumeKey(input: {
+  env: Record<string, string>;
+  paperclipApiKeyMode: PaperclipApiKeyMode;
+  hasExplicitApiKey: boolean;
+}): string | null {
+  if (input.paperclipApiKeyMode !== "prefer_explicit" || !input.hasExplicitApiKey) {
+    return null;
+  }
+
+  const apiKey = input.env.PAPERCLIP_API_KEY?.trim() ?? "";
+  const agentId = input.env.PAPERCLIP_AGENT_ID?.trim() ?? "";
+  const companyId = input.env.PAPERCLIP_COMPANY_ID?.trim() ?? "";
+  const apiUrl = input.env.PAPERCLIP_API_URL?.trim() ?? "";
+  if (!apiKey || !agentId || !companyId || !apiUrl) return null;
+
+  const digest = createHash("sha256")
+    .update(`${apiUrl}\n${companyId}\n${agentId}\n${apiKey}`)
+    .digest("hex")
+    .slice(0, 20);
+  return `paperclip-explicit-${digest}`;
+}
+
+export function resolvePaperclipApiKeyMode(
+  value: unknown,
+  fallback: PaperclipApiKeyMode = "prefer_run_jwt",
+): PaperclipApiKeyMode {
+  const normalized = asString(value, "").trim().toLowerCase();
+  if (normalized === "prefer_explicit") return "prefer_explicit";
+  if (normalized === "prefer_run_jwt") return "prefer_run_jwt";
+  return fallback;
+}
+
+export async function applyPaperclipAuthPreference(input: {
+  env: Record<string, string>;
+  authToken: string | null | undefined;
+  hasExplicitApiKey: boolean;
+  paperclipApiKeyMode: PaperclipApiKeyMode;
+  adapterLabel: string;
+  onLog?: AdapterLogFn;
+}): Promise<void> {
+  const { env, authToken, hasExplicitApiKey, paperclipApiKeyMode, adapterLabel } = input;
+  const onLog = input.onLog ?? (async () => {});
+  const token = typeof authToken === "string" && authToken.trim().length > 0 ? authToken.trim() : null;
+
+  if (token && paperclipApiKeyMode !== "prefer_explicit") {
+    if (hasExplicitApiKey && env.PAPERCLIP_API_KEY !== token) {
+      await onLog(
+        "stderr",
+        `[paperclip] ${adapterLabel}: overriding explicit PAPERCLIP_API_KEY with per-run JWT (paperclipApiKeyMode=prefer_run_jwt).\n`,
+      );
+    }
+    env.PAPERCLIP_API_KEY = token;
+    return;
+  }
+
+  if (!hasExplicitApiKey && token) {
+    env.PAPERCLIP_API_KEY = token;
+    return;
+  }
+
+  if (paperclipApiKeyMode === "prefer_run_jwt" && hasExplicitApiKey && !token) {
+    await onLog(
+      "stderr",
+      `[paperclip] ${adapterLabel}: no per-run JWT provided; falling back to explicit PAPERCLIP_API_KEY.\n`,
+    );
+  }
+}
+
+export async function verifyPaperclipAgentIdentity(input: {
+  env: Record<string, string>;
+  expectedAgentId: string;
+  expectedAgentName?: string | null;
+  adapterLabel: string;
+  onLog?: AdapterLogFn;
+  timeoutMs?: number;
+}): Promise<void> {
+  const onLog = input.onLog ?? (async () => {});
+  const apiUrl = input.env.PAPERCLIP_API_URL?.trim() ?? "";
+  const apiKey = input.env.PAPERCLIP_API_KEY?.trim() ?? "";
+  const expectedAgentId = input.expectedAgentId.trim();
+  if (!expectedAgentId) return;
+  if (!apiUrl) {
+    throw new Error(`[paperclip] ${input.adapterLabel}: missing PAPERCLIP_API_URL for identity preflight.`);
+  }
+  if (!apiKey) {
+    throw new Error(`[paperclip] ${input.adapterLabel}: missing PAPERCLIP_API_KEY for identity preflight.`);
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+    ? Math.max(1000, input.timeoutMs)
+    : 5000;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl.replace(/\/+$/, "")}/api/agents/me`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`[paperclip] ${input.adapterLabel}: identity preflight request failed: ${reason}`);
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `[paperclip] ${input.adapterLabel}: identity preflight failed (${response.status} ${response.statusText})${body ? `: ${body}` : ""}`,
+    );
+  }
+
+  const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+  const actualAgentId = typeof payload?.id === "string" ? payload.id : "";
+  const actualAgentName = typeof payload?.name === "string" ? payload.name : "";
+  if (!actualAgentId) {
+    throw new Error(`[paperclip] ${input.adapterLabel}: /api/agents/me response missing agent id.`);
+  }
+
+  if (actualAgentId !== expectedAgentId) {
+    await onLog(
+      "stderr",
+      `[paperclip] ${input.adapterLabel}: identity mismatch (expected id=${expectedAgentId}, actual id=${actualAgentId}, actual name=${actualAgentName || "<unknown>"}).\n`,
+    );
+    throw new Error(
+      `[paperclip] ${input.adapterLabel}: authenticated identity mismatch (expected ${expectedAgentId}, got ${actualAgentId}).`,
+    );
+  }
+
+  const expectedName = typeof input.expectedAgentName === "string" ? input.expectedAgentName.trim() : "";
+  if (expectedName && actualAgentName && actualAgentName !== expectedName) {
+    await onLog(
+      "stderr",
+      `[paperclip] ${input.adapterLabel}: identity name differs (expected "${expectedName}", got "${actualAgentName}").\n`,
+    );
+  }
 }
 
 export function defaultPathForPlatform() {

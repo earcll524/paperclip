@@ -57,6 +57,7 @@ describe("resolveRuntimeSessionParamsForWorkspace", () => {
 
     const result = resolveRuntimeSessionParamsForWorkspace({
       agentId,
+      adapterType: "codex_local",
       previousSessionParams: {
         sessionId: "session-1",
         cwd: fallbackCwd,
@@ -71,11 +72,13 @@ describe("resolveRuntimeSessionParamsForWorkspace", () => {
       workspaceId: "workspace-1",
     });
     expect(result.warning).toContain("Attempting to resume session");
+    expect(result.clearLegacySessionId).toBe(false);
   });
 
   it("does not migrate when previous session cwd is not the fallback workspace", () => {
     const result = resolveRuntimeSessionParamsForWorkspace({
       agentId: "agent-123",
+      adapterType: "codex_local",
       previousSessionParams: {
         sessionId: "session-1",
         cwd: "/tmp/some-other-cwd",
@@ -90,6 +93,7 @@ describe("resolveRuntimeSessionParamsForWorkspace", () => {
       workspaceId: "workspace-1",
     });
     expect(result.warning).toBeNull();
+    expect(result.clearLegacySessionId).toBe(false);
   });
 
   it("does not migrate when resolved workspace id differs from previous session workspace id", () => {
@@ -98,6 +102,7 @@ describe("resolveRuntimeSessionParamsForWorkspace", () => {
 
     const result = resolveRuntimeSessionParamsForWorkspace({
       agentId,
+      adapterType: "codex_local",
       previousSessionParams: {
         sessionId: "session-1",
         cwd: fallbackCwd,
@@ -115,6 +120,30 @@ describe("resolveRuntimeSessionParamsForWorkspace", () => {
       workspaceId: "workspace-1",
     });
     expect(result.warning).toBeNull();
+    expect(result.clearLegacySessionId).toBe(false);
+  });
+
+  it("starts a fresh session when gemini moves from fallback workspace to project workspace", () => {
+    const agentId = "agent-123";
+    const fallbackCwd = resolveDefaultAgentWorkspaceDir(agentId);
+
+    const result = resolveRuntimeSessionParamsForWorkspace({
+      agentId,
+      adapterType: "gemini_local",
+      previousSessionParams: {
+        sessionId: "session-1",
+        cwd: fallbackCwd,
+        workspaceId: "workspace-1",
+      },
+      resolvedWorkspace: buildResolvedWorkspace({ cwd: "/tmp/new-project-cwd" }),
+    });
+
+    expect(result.sessionParams).toEqual({
+      cwd: "/tmp/new-project-cwd",
+      workspaceId: "workspace-1",
+    });
+    expect(result.warning).toContain("Starting a fresh Gemini session");
+    expect(result.clearLegacySessionId).toBe(true);
   });
 });
 

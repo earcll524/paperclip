@@ -54,6 +54,7 @@ export function agentRoutes(db: Db) {
     cursor: "instructionsFilePath",
   };
   const KNOWN_INSTRUCTIONS_PATH_KEYS = new Set(["instructionsFilePath", "agentsMdPath"]);
+  const OPERATOR_MODE_ADAPTER_DENYLIST = new Set(["gemini_local"]);
 
   const router = Router();
   const svc = agentService(db);
@@ -223,6 +224,27 @@ export function agentRoutes(db: Db) {
     };
   }
 
+  function parsePaperclipMode(runtimeConfig: unknown) {
+    const mode = asNonEmptyString(asRecord(runtimeConfig)?.paperclipMode);
+    return mode ? mode.toLowerCase() : null;
+  }
+
+  function isOperatorMode(runtimeConfig: unknown) {
+    return parsePaperclipMode(runtimeConfig) === "operator";
+  }
+
+  function assertOperatorModeAdapterCompatibility(
+    adapterType: string | null | undefined,
+    runtimeConfig: unknown,
+  ) {
+    if (!isOperatorMode(runtimeConfig)) return;
+    if (adapterType && OPERATOR_MODE_ADAPTER_DENYLIST.has(adapterType)) {
+      throw unprocessable(
+        `Operator-mode agents cannot use ${adapterType}. Use codex_local, openclaw_gateway, or another shell-capable adapter.`,
+      );
+    }
+  }
+
   function generateEd25519PrivateKeyPem(): string {
     const { privateKey } = generateKeyPairSync("ed25519");
     return privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -271,15 +293,17 @@ export function agentRoutes(db: Db) {
     companyId: string,
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown>,
+    agentRuntimeConfig: unknown = {},
   ) {
+    assertOperatorModeAdapterCompatibility(adapterType, agentRuntimeConfig);
     if (adapterType !== "opencode_local") return;
-    const { config: runtimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(companyId, adapterConfig);
-    const runtimeEnv = asRecord(runtimeConfig.env) ?? {};
+    const { config: resolvedRuntimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(companyId, adapterConfig);
+    const runtimeEnv = asRecord(resolvedRuntimeConfig.env) ?? {};
     try {
       await ensureOpenCodeModelConfiguredAndAvailable({
-        model: runtimeConfig.model,
-        command: runtimeConfig.command,
-        cwd: runtimeConfig.cwd,
+        model: resolvedRuntimeConfig.model,
+        command: resolvedRuntimeConfig.command,
+        cwd: resolvedRuntimeConfig.cwd,
         env: runtimeEnv,
       });
     } catch (err) {
@@ -782,6 +806,7 @@ export function agentRoutes(db: Db) {
       companyId,
       hireInput.adapterType,
       normalizedAdapterConfig,
+      hireInput.runtimeConfig ?? {},
     );
     const normalizedHireInput = {
       ...hireInput,
@@ -922,6 +947,7 @@ export function agentRoutes(db: Db) {
       companyId,
       req.body.adapterType,
       normalizedAdapterConfig,
+      req.body.runtimeConfig ?? {},
     );
 
     const agent = await svc.create(companyId, {
@@ -1116,6 +1142,9 @@ export function agentRoutes(db: Db) {
     const touchesAdapterConfiguration =
       Object.prototype.hasOwnProperty.call(patchData, "adapterType") ||
       Object.prototype.hasOwnProperty.call(patchData, "adapterConfig");
+    const effectiveRuntimeConfig = Object.prototype.hasOwnProperty.call(patchData, "runtimeConfig")
+      ? ((asRecord(patchData.runtimeConfig) ?? {}) as Record<string, unknown>)
+      : (asRecord(existing.runtimeConfig) ?? {});
     if (touchesAdapterConfiguration) {
       const rawEffectiveAdapterConfig = Object.prototype.hasOwnProperty.call(patchData, "adapterConfig")
         ? (asRecord(patchData.adapterConfig) ?? {})
@@ -1137,6 +1166,14 @@ export function agentRoutes(db: Db) {
         existing.companyId,
         requestedAdapterType,
         effectiveAdapterConfig,
+        effectiveRuntimeConfig,
+      );
+    } else if (touchesAdapterConfiguration || Object.prototype.hasOwnProperty.call(patchData, "runtimeConfig")) {
+      await assertAdapterConfigConstraints(
+        existing.companyId,
+        requestedAdapterType,
+        (asRecord(patchData.adapterConfig) ?? asRecord(existing.adapterConfig) ?? {}),
+        effectiveRuntimeConfig,
       );
     }
 
@@ -1345,7 +1382,7 @@ export function agentRoutes(db: Db) {
     res.status(202).json(run);
   });
 
-  router.post("/agents/:id/heartbeat/invoke", async (req, res) => {
+  router.post("/agents/:id/heartbeat/invoke", validate(wakeAgentSchema), async (req, res) => {
     const id = req.params.id as string;
     const agent = await svc.getById(id);
     if (!agent) {
@@ -1359,19 +1396,20 @@ export function agentRoutes(db: Db) {
       return;
     }
 
-    const run = await heartbeat.invoke(
-      id,
-      "on_demand",
-      {
+    const run = await heartbeat.wakeup(id, {
+      source: req.body.source,
+      triggerDetail: req.body.triggerDetail ?? "manual",
+      reason: req.body.reason ?? null,
+      payload: req.body.payload ?? null,
+      idempotencyKey: req.body.idempotencyKey ?? null,
+      requestedByActorType: req.actor.type === "agent" ? "agent" : "user",
+      requestedByActorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
+      contextSnapshot: {
         triggeredBy: req.actor.type,
         actorId: req.actor.type === "agent" ? req.actor.agentId : req.actor.userId,
+        forceFreshSession: req.body.forceFreshSession === true,
       },
-      "manual",
-      {
-        actorType: req.actor.type === "agent" ? "agent" : "user",
-        actorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
-      },
-    );
+    });
 
     if (!run) {
       res.status(202).json({ status: "skipped" });
@@ -1520,6 +1558,34 @@ export function agentRoutes(db: Db) {
     }
 
     res.json(run);
+  });
+
+  router.post("/heartbeat/recover", async (req, res) => {
+    assertBoard(req);
+    const body = asRecord(req.body) ?? {};
+    const orphanedRunStaleMs = parseNumberLike(body.orphanedRunStaleMs);
+    const queuedRunStaleMs = parseNumberLike(body.queuedRunStaleMs);
+    const staleAgentHeartbeatMs = parseNumberLike(body.staleAgentHeartbeatMs);
+
+    const summary = await heartbeat.recoverStalledWork({
+      orphanedRunStaleMs: orphanedRunStaleMs ?? undefined,
+      queuedRunStaleMs: queuedRunStaleMs ?? undefined,
+      staleAgentHeartbeatMs: staleAgentHeartbeatMs ?? undefined,
+    });
+
+    if (req.actor.companyId) {
+      await logActivity(db, {
+        companyId: req.actor.companyId,
+        actorType: req.actor.type === "board" ? "user" : "agent",
+        actorId: getActorInfo(req).actorId,
+        action: "heartbeat.recovered",
+        entityType: "heartbeat_run",
+        entityId: "recovery-pass",
+        details: summary,
+      }).catch(() => undefined);
+    }
+
+    res.json(summary);
   });
 
   router.get("/heartbeat-runs/:runId/events", async (req, res) => {

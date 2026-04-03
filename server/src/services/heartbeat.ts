@@ -2,11 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { BillingType } from "@paperclipai/shared";
 import {
   agents,
+  activityLog,
   agentRuntimeState,
   agentTaskSessions,
   agentWakeupRequests,
@@ -72,6 +73,33 @@ const SESSIONED_LOCAL_ADAPTERS = new Set([
   "opencode_local",
   "pi_local",
 ]);
+const ACTIVE_HEARTBEAT_RUN_STATUSES = new Set(["queued", "running"]);
+const DEFAULT_ORPHANED_RUN_STALE_MS = 5 * 60 * 1000;
+const DEFAULT_STALE_QUEUED_RUN_MS = 60 * 60 * 1000;
+const DEFAULT_STALE_AGENT_HEARTBEAT_MS = 2 * 60 * 60 * 1000;
+const ACTIVE_ASSIGNED_ISSUE_STATUSES = ["todo", "in_progress", "in_review"] as const;
+const CONTINUITY_ASSIGNED_ISSUE_STATUSES = ["backlog", "todo", "blocked", "in_progress", "in_review"] as const;
+const CONTINUITY_REPEAT_LOOKBACK_HOURS = 6;
+const CONTINUITY_REPEAT_THRESHOLD = 2;
+const OPERATOR_MODE_ADAPTER_DENYLIST = new Set(["gemini_local"]);
+
+function readPaperclipMode(runtimeConfig: unknown) {
+  const runtime = parseObject(runtimeConfig);
+  const mode = typeof runtime.paperclipMode === "string" ? runtime.paperclipMode.trim().toLowerCase() : "";
+  return mode.length > 0 ? mode : null;
+}
+
+function isOperatorModeRuntime(runtimeConfig: unknown) {
+  return readPaperclipMode(runtimeConfig) === "operator";
+}
+
+function assertOperatorModeAdapterAllowed(agent: typeof agents.$inferSelect) {
+  if (!isOperatorModeRuntime(agent.runtimeConfig)) return;
+  if (!OPERATOR_MODE_ADAPTER_DENYLIST.has(agent.adapterType)) return;
+  throw new Error(
+    `Operator-mode agent "${agent.name}" cannot run on ${agent.adapterType}. Use codex_local, openclaw_gateway, or another shell-capable adapter.`,
+  );
+}
 
 function deriveRepoNameFromRepoUrl(repoUrl: string | null): string | null {
   const trimmed = repoUrl?.trim() ?? "";
@@ -176,6 +204,10 @@ function normalizeMaxConcurrentRuns(value: unknown) {
   const parsed = Math.floor(asNumber(value, HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT));
   if (!Number.isFinite(parsed)) return HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT;
   return Math.max(HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT, Math.min(HEARTBEAT_MAX_CONCURRENT_RUNS_MAX, parsed));
+}
+
+function isActiveHeartbeatRunStatus(status: string | null | undefined) {
+  return status ? ACTIVE_HEARTBEAT_RUN_STATUSES.has(status) : false;
 }
 
 async function withAgentStartLock<T>(agentId: string, fn: () => Promise<T>) {
@@ -388,22 +420,25 @@ export function parseSessionCompactionPolicy(agent: typeof agents.$inferSelect):
 
 export function resolveRuntimeSessionParamsForWorkspace(input: {
   agentId: string;
+  adapterType: string | null | undefined;
   previousSessionParams: Record<string, unknown> | null;
   resolvedWorkspace: ResolvedWorkspaceForRun;
 }) {
-  const { agentId, previousSessionParams, resolvedWorkspace } = input;
+  const { agentId, adapterType, previousSessionParams, resolvedWorkspace } = input;
   const previousSessionId = readNonEmptyString(previousSessionParams?.sessionId);
   const previousCwd = readNonEmptyString(previousSessionParams?.cwd);
   if (!previousSessionId || !previousCwd) {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
     };
   }
   if (resolvedWorkspace.source !== "project_primary") {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
     };
   }
   const projectCwd = readNonEmptyString(resolvedWorkspace.cwd);
@@ -411,6 +446,7 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
     };
   }
   const fallbackAgentHomeCwd = resolveDefaultAgentWorkspaceDir(agentId);
@@ -418,12 +454,14 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
     };
   }
   if (path.resolve(projectCwd) === path.resolve(previousCwd)) {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
     };
   }
   const previousWorkspaceId = readNonEmptyString(previousSessionParams?.workspaceId);
@@ -435,6 +473,24 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
     return {
       sessionParams: previousSessionParams,
       warning: null as string | null,
+      clearLegacySessionId: false,
+    };
+  }
+
+  if (adapterType === "gemini_local") {
+    const freshSessionParams: Record<string, unknown> = {
+      cwd: projectCwd,
+    };
+    if (resolvedWorkspace.workspaceId) freshSessionParams.workspaceId = resolvedWorkspace.workspaceId;
+    if (resolvedWorkspace.repoUrl) freshSessionParams.repoUrl = resolvedWorkspace.repoUrl;
+    if (resolvedWorkspace.repoRef) freshSessionParams.repoRef = resolvedWorkspace.repoRef;
+
+    return {
+      sessionParams: freshSessionParams,
+      warning:
+        `Project workspace "${projectCwd}" is now available. ` +
+        `Starting a fresh Gemini session instead of resuming fallback session "${previousSessionId}" from "${previousCwd}" because Gemini sessions are project-scoped.`,
+      clearLegacySessionId: true,
     };
   }
 
@@ -451,6 +507,7 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
     warning:
       `Project workspace "${projectCwd}" is now available. ` +
       `Attempting to resume session "${previousSessionId}" that was previously saved in fallback workspace "${previousCwd}".`,
+    clearLegacySessionId: false,
   };
 }
 
@@ -485,6 +542,36 @@ function deriveTaskKey(
     readNonEmptyString(payload?.issueId) ??
     null
   );
+}
+
+/**
+ * Synthetic task key for timer/heartbeat wakes that have no issue context.
+ * This allows timer wakes to participate in the `agentTaskSessions` system
+ * and benefit from robust session resume, instead of relying solely on the
+ * simpler `agentRuntimeState.sessionId` fallback.
+ */
+const HEARTBEAT_TASK_KEY = "__heartbeat__";
+
+/**
+ * Extended task key derivation that falls back to a stable synthetic key
+ * for timer/heartbeat wakes. This ensures timer wakes can resume their
+ * previous session via `agentTaskSessions` instead of starting fresh.
+ *
+ * The synthetic key is only used when:
+ * - No explicit task/issue key exists in the context
+ * - The wake source is "timer" (scheduled heartbeat)
+ */
+export function deriveTaskKeyWithHeartbeatFallback(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+  payload: Record<string, unknown> | null | undefined,
+) {
+  const explicit = deriveTaskKey(contextSnapshot, payload);
+  if (explicit) return explicit;
+
+  const wakeSource = readNonEmptyString(contextSnapshot?.wakeSource);
+  if (wakeSource === "timer") return HEARTBEAT_TASK_KEY;
+
+  return null;
 }
 
 export function shouldResetTaskSessionForWake(
@@ -524,6 +611,86 @@ function deriveCommentId(
     readNonEmptyString(payload?.commentId) ??
     null
   );
+}
+
+async function detectRunContinuityOutcome(input: {
+  db: Db;
+  runId: string;
+  companyId: string;
+  agentId: string;
+  contextSnapshot: Record<string, unknown> | null | undefined;
+  runtimeConfig: Record<string, unknown> | null | undefined;
+}) {
+  const { db } = input;
+  const explicitIssueId = readNonEmptyString(input.contextSnapshot?.issueId);
+  const assignedOpenIssues = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, input.companyId),
+        eq(issues.assigneeAgentId, input.agentId),
+        inArray(issues.status, [...CONTINUITY_ASSIGNED_ISSUE_STATUSES]),
+        isNull(issues.hiddenAt),
+      ),
+    );
+  const mutationRow = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, input.companyId),
+        eq(activityLog.runId, input.runId),
+        eq(activityLog.entityType, "issue"),
+      ),
+    )
+    .then((rows) => rows[0] ?? { count: 0 });
+
+  const boardMutationDetected = Number(mutationRow.count ?? 0) > 0;
+  const assignedOpenIssueIds = assignedOpenIssues.map((issue) => issue.id);
+  const hasOpenWork = Boolean(explicitIssueId) || assignedOpenIssueIds.length > 0;
+  const operatorMode = isOperatorModeRuntime(input.runtimeConfig);
+  let recentNoMutationCount = 0;
+  if (operatorMode && hasOpenWork && !boardMutationDetected) {
+    const lookbackStart = new Date(Date.now() - CONTINUITY_REPEAT_LOOKBACK_HOURS * 3600 * 1000);
+    const repeatedConditions = [
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId),
+      gt(heartbeatRuns.createdAt, lookbackStart),
+      sql`${heartbeatRuns.id} <> ${input.runId}`,
+      sql`${heartbeatRuns.resultJson} -> 'continuity' ->> 'status' in ('success_no_mutation_with_open_work', 'failed_continuity')`,
+    ];
+    if (explicitIssueId) {
+      repeatedConditions.push(
+        sql`${heartbeatRuns.resultJson} -> 'continuity' ->> 'explicitIssueId' = ${explicitIssueId}`,
+      );
+    }
+    const repeatedRow = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(heartbeatRuns)
+      .where(and(...repeatedConditions))
+      .then((rows) => rows[0] ?? { count: 0 });
+    recentNoMutationCount = Number(repeatedRow.count ?? 0) + 1;
+  }
+  const repeatedWithinLookback = recentNoMutationCount >= CONTINUITY_REPEAT_THRESHOLD;
+  const continuityStatus =
+    hasOpenWork && !boardMutationDetected
+      ? operatorMode && repeatedWithinLookback
+        ? "failed_continuity"
+        : "success_no_mutation_with_open_work"
+      : "ok";
+
+  return {
+    status: continuityStatus,
+    operatorMode,
+    hadExplicitIssueContext: Boolean(explicitIssueId),
+    explicitIssueId,
+    assignedOpenIssueCount: assignedOpenIssueIds.length,
+    assignedOpenIssueIds: assignedOpenIssueIds.slice(0, 10),
+    boardMutationDetected,
+    recentNoMutationCount,
+    repeatedWithinLookback,
+  };
 }
 
 function enrichWakeContextSnapshot(input: {
@@ -1499,6 +1666,46 @@ export function heartbeatService(db: Db) {
     return { reaped: reaped.length, runIds: reaped };
   }
 
+  async function cancelStaleQueuedRuns(opts?: { staleThresholdMs?: number }) {
+    const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_QUEUED_RUN_MS;
+    const now = new Date();
+
+    const queuedRuns = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "queued"));
+
+    if (queuedRuns.length === 0) {
+      return { cancelled: 0, runIds: [] as string[] };
+    }
+
+    const runningRows = await db
+      .select({ agentId: heartbeatRuns.agentId })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "running"));
+    const runningAgentIds = new Set(runningRows.map((row) => row.agentId));
+
+    const staleRuns = queuedRuns.filter((run) => {
+      const createdAtMs = new Date(run.createdAt).getTime();
+      return now.getTime() - createdAtMs >= staleThresholdMs && !runningAgentIds.has(run.agentId);
+    });
+
+    const cancelledRunIds: string[] = [];
+    for (const run of staleRuns) {
+      const cancelled = await cancelRunInternal(
+        run.id,
+        `Queued run exceeded recovery threshold (${Math.floor(staleThresholdMs / 60000)} minutes) without being claimed`,
+      );
+      if (cancelled) cancelledRunIds.push(cancelled.id);
+    }
+
+    if (cancelledRunIds.length > 0) {
+      logger.warn({ cancelledRunIds }, "cancelled stale queued heartbeat runs");
+    }
+
+    return { cancelled: cancelledRunIds.length, runIds: cancelledRunIds };
+  }
+
   async function resumeQueuedRuns() {
     const queuedRuns = await db
       .select({ agentId: heartbeatRuns.agentId })
@@ -1637,7 +1844,7 @@ export function heartbeatService(db: Db) {
 
     const runtime = await ensureRuntimeState(agent);
     const context = parseObject(run.contextSnapshot);
-    const taskKey = deriveTaskKey(context, null);
+    const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
     const sessionCodec = getAdapterSessionCodec(agent.adapterType);
     const issueId = readNonEmptyString(context.issueId);
     const issueContext = issueId
@@ -1878,6 +2085,7 @@ export function heartbeatService(db: Db) {
     }
     const runtimeSessionResolution = resolveRuntimeSessionParamsForWorkspace({
       agentId: agent.id,
+      adapterType: agent.adapterType,
       previousSessionParams,
       resolvedWorkspace: {
         ...resolvedWorkspace,
@@ -1927,7 +2135,9 @@ export function heartbeatService(db: Db) {
     if (executionWorkspace.projectId && !readNonEmptyString(context.projectId)) {
       context.projectId = executionWorkspace.projectId;
     }
-    const runtimeSessionFallback = taskKey || resetTaskSession ? null : runtime.sessionId;
+    const runtimeSessionFallback = taskKey || resetTaskSession || runtimeSessionResolution.clearLegacySessionId
+      ? null
+      : runtime.sessionId;
     let previousSessionDisplayId = truncateDisplayId(
       taskSessionForRun?.sessionDisplayId ??
         (sessionCodec.getDisplayId ? sessionCodec.getDisplayId(runtimeSessionParams) : null) ??
@@ -2064,6 +2274,24 @@ export function heartbeatService(db: Db) {
       for (const warning of runtimeWorkspaceWarnings) {
         const logEntry = formatRuntimeWorkspaceWarningLog(warning);
         await onLog(logEntry.stream, logEntry.chunk);
+      }
+      try {
+        assertOperatorModeAdapterAllowed(agent);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await onLog("stderr", `[paperclip] ${message}\n`);
+        await appendRunEvent(currentRun, seq++, {
+          eventType: "lifecycle",
+          stream: "system",
+          level: "error",
+          message: "operator-mode adapter mismatch",
+          payload: {
+            agentId: agent.id,
+            adapterType: agent.adapterType,
+            paperclipMode: readPaperclipMode(agent.runtimeConfig),
+          },
+        });
+        throw error;
       }
       const adapterEnv = Object.fromEntries(
         Object.entries(parseObject(resolvedConfig.env)).filter(
@@ -2235,15 +2463,6 @@ export function heartbeatService(db: Db) {
         logSummary = await runLogStore.finalize(handle);
       }
 
-      const status =
-        outcome === "succeeded"
-          ? "succeeded"
-          : outcome === "cancelled"
-            ? "cancelled"
-            : outcome === "timed_out"
-              ? "timed_out"
-              : "failed";
-
       const usageJson =
         normalizedUsage || adapterResult.costUsd != null
           ? ({
@@ -2270,16 +2489,58 @@ export function heartbeatService(db: Db) {
             } as Record<string, unknown>)
           : null;
 
+      let continuity: Awaited<ReturnType<typeof detectRunContinuityOutcome>> | null = null;
+      if (outcome === "succeeded") {
+        continuity = await detectRunContinuityOutcome({
+          db,
+          runId: run.id,
+          companyId: agent.companyId,
+          agentId: agent.id,
+          contextSnapshot: parseObject(run.contextSnapshot),
+          runtimeConfig: parseObject(agent.runtimeConfig),
+        });
+      }
+
+      const adapterResultJson =
+        adapterResult.resultJson && typeof adapterResult.resultJson === "object" && !Array.isArray(adapterResult.resultJson)
+          ? { ...(adapterResult.resultJson as Record<string, unknown>) }
+          : null;
+      const resultJson =
+        continuity
+          ? {
+              ...(adapterResultJson ?? {}),
+              continuity,
+              ...(adapterResultJson ? {} : { adapterResult: adapterResult.resultJson ?? null }),
+            }
+          : adapterResult.resultJson ?? null;
+      const continuityEscalatedFailure = continuity?.status === "failed_continuity";
+      const status =
+        continuityEscalatedFailure
+          ? "failed"
+          : outcome === "succeeded"
+            ? "succeeded"
+            : outcome === "cancelled"
+              ? "cancelled"
+              : outcome === "timed_out"
+                ? "timed_out"
+                : "failed";
+
       await setRunStatus(run.id, status, {
         finishedAt: new Date(),
         error:
-          outcome === "succeeded"
+          continuityEscalatedFailure
+            ? redactCurrentUserText(
+                "Operator-mode run exited without mutating issue state while open work still existed.",
+              )
+            : outcome === "succeeded"
             ? null
             : redactCurrentUserText(
                 adapterResult.errorMessage ?? (outcome === "timed_out" ? "Timed out" : "Adapter failed"),
               ),
         errorCode:
-          outcome === "timed_out"
+          continuityEscalatedFailure
+            ? "failed_continuity"
+            : outcome === "timed_out"
             ? "timeout"
             : outcome === "cancelled"
               ? "cancelled"
@@ -2289,7 +2550,7 @@ export function heartbeatService(db: Db) {
         exitCode: adapterResult.exitCode,
         signal: adapterResult.signal,
         usageJson,
-        resultJson: adapterResult.resultJson ?? null,
+        resultJson,
         sessionIdAfter: nextSessionState.displayId ?? nextSessionState.legacySessionId,
         stdoutExcerpt,
         stderrExcerpt,
@@ -2298,9 +2559,12 @@ export function heartbeatService(db: Db) {
         logCompressed: logSummary?.compressed ?? false,
       });
 
-      await setWakeupStatus(run.wakeupRequestId, outcome === "succeeded" ? "completed" : status, {
+      await setWakeupStatus(run.wakeupRequestId, outcome === "succeeded" && !continuityEscalatedFailure ? "completed" : status, {
         finishedAt: new Date(),
-        error: adapterResult.errorMessage ?? null,
+        error:
+          continuityEscalatedFailure
+            ? "Operator-mode run exited without mutating issue state while open work still existed."
+            : adapterResult.errorMessage ?? null,
       });
 
       const finalizedRun = await getRun(run.id);
@@ -2308,13 +2572,58 @@ export function heartbeatService(db: Db) {
         await appendRunEvent(finalizedRun, seq++, {
           eventType: "lifecycle",
           stream: "system",
-          level: outcome === "succeeded" ? "info" : "error",
+          level:
+            continuityEscalatedFailure
+              ? "error"
+              : outcome === "succeeded" && continuity?.status === "success_no_mutation_with_open_work"
+              ? "warn"
+              : outcome === "succeeded"
+                ? "info"
+                : "error",
           message: `run ${outcome}`,
           payload: {
             status,
             exitCode: adapterResult.exitCode,
+            continuityStatus: continuity?.status ?? null,
           },
         });
+        if (continuity?.status === "success_no_mutation_with_open_work") {
+          await appendRunEvent(finalizedRun, seq++, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message: "successful run exited without mutating issue state while open work still exists",
+            payload: continuity,
+          });
+          logger.warn(
+            {
+              runId: finalizedRun.id,
+              agentId: finalizedRun.agentId,
+              explicitIssueId: continuity.explicitIssueId,
+              assignedOpenIssueCount: continuity.assignedOpenIssueCount,
+              assignedOpenIssueIds: continuity.assignedOpenIssueIds,
+            },
+            "successful heartbeat run produced no issue mutation while open work still existed",
+          );
+        }
+        if (continuityEscalatedFailure) {
+          await appendRunEvent(finalizedRun, seq++, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message: "operator-mode run failed continuity guard after repeated no-mutation executions",
+            payload: continuity ?? undefined,
+          });
+          logger.error(
+            {
+              runId: finalizedRun.id,
+              agentId: finalizedRun.agentId,
+              explicitIssueId: continuity?.explicitIssueId ?? null,
+              recentNoMutationCount: continuity?.recentNoMutationCount ?? 0,
+            },
+            "operator-mode heartbeat run escalated to failed_continuity",
+          );
+        }
         await releaseIssueExecutionAndPromote(finalizedRun);
       }
 
@@ -2342,7 +2651,7 @@ export function heartbeatService(db: Db) {
           }
         }
       }
-      await finalizeAgentStatus(agent.id, outcome);
+      await finalizeAgentStatus(agent.id, continuityEscalatedFailure ? "failed" : outcome);
     } catch (err) {
       const message = redactCurrentUserText(err instanceof Error ? err.message : "Unknown adapter failure");
       logger.error({ err, runId }, "heartbeat execution failed");
@@ -2441,11 +2750,21 @@ export function heartbeatService(db: Db) {
         }
   }
 
-  async function releaseIssueExecutionAndPromote(run: typeof heartbeatRuns.$inferSelect) {
-    const promotedRun = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select id from issues where company_id = ${run.companyId} and execution_run_id = ${run.id} for update`,
-      );
+  async function clearIssueExecutionAndPromote(input: {
+    companyId: string;
+    executionRunId: string;
+    issueId?: string | null;
+  }) {
+    const cleared = await db.transaction(async (tx) => {
+      if (input.issueId) {
+        await tx.execute(
+          sql`select id from issues where company_id = ${input.companyId} and id = ${input.issueId} for update`,
+        );
+      } else {
+        await tx.execute(
+          sql`select id from issues where company_id = ${input.companyId} and execution_run_id = ${input.executionRunId} for update`,
+        );
+      }
 
       const issue = await tx
         .select({
@@ -2453,10 +2772,14 @@ export function heartbeatService(db: Db) {
           companyId: issues.companyId,
         })
         .from(issues)
-        .where(and(eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)))
+        .where(
+          input.issueId
+            ? and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))
+            : and(eq(issues.companyId, input.companyId), eq(issues.executionRunId, input.executionRunId)),
+        )
         .then((rows) => rows[0] ?? null);
 
-      if (!issue) return;
+      if (!issue) return null;
 
       await tx
         .update(issues)
@@ -2483,7 +2806,9 @@ export function heartbeatService(db: Db) {
           .limit(1)
           .then((rows) => rows[0] ?? null);
 
-        if (!deferred) return null;
+        if (!deferred) {
+          return { issueId: issue.id, promotedRun: null as typeof heartbeatRuns.$inferSelect | null };
+        }
 
         const deferredAgent = await tx
           .select()
@@ -2572,11 +2897,12 @@ export function heartbeatService(db: Db) {
           })
           .where(eq(issues.id, issue.id));
 
-        return newRun;
+        return { issueId: issue.id, promotedRun: newRun };
       }
     });
 
-    if (!promotedRun) return;
+    const promotedRun = cleared?.promotedRun ?? null;
+    if (!promotedRun) return cleared;
 
     publishLiveEvent({
       companyId: promotedRun.companyId,
@@ -2591,6 +2917,188 @@ export function heartbeatService(db: Db) {
     });
 
     await startNextQueuedRunForAgent(promotedRun.agentId);
+    return cleared;
+  }
+
+  async function releaseIssueExecutionAndPromote(run: typeof heartbeatRuns.$inferSelect) {
+    return clearIssueExecutionAndPromote({
+      companyId: run.companyId,
+      executionRunId: run.id,
+    });
+  }
+
+  async function clearDeadIssueExecutionLocks() {
+    const lockedIssues = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(sql`${issues.executionRunId} is not null`);
+
+    if (lockedIssues.length === 0) {
+      return { cleared: 0, issueIds: [] as string[] };
+    }
+
+    const runIds = lockedIssues
+      .map((issue) => issue.executionRunId)
+      .filter((runId): runId is string => Boolean(runId));
+    const linkedRuns = runIds.length > 0
+      ? await db
+          .select({
+            id: heartbeatRuns.id,
+            status: heartbeatRuns.status,
+          })
+          .from(heartbeatRuns)
+          .where(inArray(heartbeatRuns.id, runIds))
+      : [];
+    const activeRunIds = new Set(
+      linkedRuns.filter((run) => isActiveHeartbeatRunStatus(run.status)).map((run) => run.id),
+    );
+
+    const staleIssues = lockedIssues.filter(
+      (issue) => issue.executionRunId && !activeRunIds.has(issue.executionRunId),
+    );
+
+    const clearedIssueIds: string[] = [];
+    for (const issue of staleIssues) {
+      const cleared = await clearIssueExecutionAndPromote({
+        companyId: issue.companyId,
+        executionRunId: issue.executionRunId!,
+        issueId: issue.id,
+      });
+      if (cleared) clearedIssueIds.push(cleared.issueId);
+    }
+
+    if (clearedIssueIds.length > 0) {
+      logger.warn({ issueIds: clearedIssueIds }, "cleared dead issue execution locks");
+    }
+
+    return { cleared: clearedIssueIds.length, issueIds: clearedIssueIds };
+  }
+
+  async function nudgeStaleAgents(opts?: { staleHeartbeatMs?: number }) {
+    const staleHeartbeatMs = opts?.staleHeartbeatMs ?? DEFAULT_STALE_AGENT_HEARTBEAT_MS;
+    const now = new Date();
+
+    const activeAssignments = await db
+      .select({
+        agentId: issues.assigneeAgentId,
+        count: sql<number>`count(*)`,
+      })
+      .from(issues)
+      .where(
+        and(
+          sql`${issues.assigneeAgentId} is not null`,
+          inArray(issues.status, [...ACTIVE_ASSIGNED_ISSUE_STATUSES]),
+        ),
+      )
+      .groupBy(issues.assigneeAgentId);
+    const activeAssignmentsByAgentId = new Map(
+      activeAssignments
+        .filter((row) => row.agentId)
+        .map((row) => [row.agentId!, Number(row.count ?? 0)]),
+    );
+
+    const activeRuns = await db
+      .select({
+        agentId: heartbeatRuns.agentId,
+      })
+      .from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.status, ["queued", "running"]));
+    const activeRunCountsByAgentId = new Map<string, number>();
+    for (const row of activeRuns) {
+      activeRunCountsByAgentId.set(row.agentId, (activeRunCountsByAgentId.get(row.agentId) ?? 0) + 1);
+    }
+
+    const allAgents = await db.select().from(agents);
+    const nudgedAgents: Array<{ agentId: string; runId: string | null }> = [];
+
+    for (const agent of allAgents) {
+      if (agent.status === "paused" || agent.status === "terminated" || agent.status === "pending_approval") continue;
+
+      const assignedCount = activeAssignmentsByAgentId.get(agent.id) ?? 0;
+      if (assignedCount <= 0) continue;
+      if ((activeRunCountsByAgentId.get(agent.id) ?? 0) > 0) continue;
+
+      const baseline = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime();
+      if (now.getTime() - baseline < staleHeartbeatMs) continue;
+
+      const run = await enqueueWakeup(agent.id, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "stale_agent_recovery",
+        requestedByActorType: "system",
+        requestedByActorId: "heartbeat_recovery",
+        contextSnapshot: {
+          source: "recovery",
+          reason: "stale_agent_heartbeat",
+          recoveryAt: now.toISOString(),
+          activeAssignmentCount: assignedCount,
+        },
+      });
+      nudgedAgents.push({ agentId: agent.id, runId: run?.id ?? null });
+    }
+
+    if (nudgedAgents.length > 0) {
+      logger.warn({ nudgedAgents }, "nudged stale agents with active assignments");
+    }
+
+    return { nudged: nudgedAgents.length, agents: nudgedAgents };
+  }
+
+  async function reconcileStaleRunningAgentStatuses() {
+    const runningAgents = await db
+      .select({
+        id: agents.id,
+      })
+      .from(agents)
+      .where(eq(agents.status, "running"));
+
+    const reconciledAgentIds: string[] = [];
+    for (const agent of runningAgents) {
+      const runningCount = await countRunningRunsForAgent(agent.id);
+      if (runningCount > 0) continue;
+      await finalizeAgentStatus(agent.id, "cancelled");
+      reconciledAgentIds.push(agent.id);
+    }
+
+    if (reconciledAgentIds.length > 0) {
+      logger.warn({ agentIds: reconciledAgentIds }, "reconciled stale running agent statuses");
+    }
+
+    return { reconciled: reconciledAgentIds.length, agentIds: reconciledAgentIds };
+  }
+
+  async function recoverStalledWork(opts?: {
+    orphanedRunStaleMs?: number;
+    queuedRunStaleMs?: number;
+    staleAgentHeartbeatMs?: number;
+  }) {
+    const thresholds = {
+      orphanedRunStaleMs: opts?.orphanedRunStaleMs ?? DEFAULT_ORPHANED_RUN_STALE_MS,
+      queuedRunStaleMs: opts?.queuedRunStaleMs ?? DEFAULT_STALE_QUEUED_RUN_MS,
+      staleAgentHeartbeatMs: opts?.staleAgentHeartbeatMs ?? DEFAULT_STALE_AGENT_HEARTBEAT_MS,
+    };
+
+    const reaped = await reapOrphanedRuns({ staleThresholdMs: thresholds.orphanedRunStaleMs });
+    await resumeQueuedRuns();
+    const cancelledQueued = await cancelStaleQueuedRuns({ staleThresholdMs: thresholds.queuedRunStaleMs });
+    const clearedLocks = await clearDeadIssueExecutionLocks();
+    await resumeQueuedRuns();
+    const nudgedAgents = await nudgeStaleAgents({ staleHeartbeatMs: thresholds.staleAgentHeartbeatMs });
+    const reconciledAgents = await reconcileStaleRunningAgentStatuses();
+
+    return {
+      recoveredAt: new Date().toISOString(),
+      thresholds,
+      reaped,
+      cancelledQueued,
+      clearedLocks,
+      nudgedAgents,
+      reconciledAgents,
+    };
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}) {
@@ -3404,6 +3912,8 @@ export function heartbeatService(db: Db) {
     wakeup: enqueueWakeup,
 
     reapOrphanedRuns,
+
+    recoverStalledWork,
 
     resumeQueuedRuns,
 

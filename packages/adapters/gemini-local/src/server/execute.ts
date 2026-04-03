@@ -16,14 +16,21 @@ import {
   joinPromptSections,
   ensurePathInEnv,
   listPaperclipSkillEntries,
+  normalizeAdapterEnvBindings,
   removeMaintainerOnlySkillSymlinks,
   parseObject,
+  resolvePaperclipApiKeyMode,
+  resolveAdapterEnvString,
+  buildExplicitPaperclipResumeKey,
+  applyPaperclipAuthPreference,
   redactEnvForLogs,
   renderTemplate,
   runChildProcess,
+  verifyPaperclipAgentIdentity,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "../index.js";
 import {
+  detectGeminiCapacityExhausted,
   describeGeminiFailure,
   detectGeminiAuthRequired,
   isGeminiTurnLimitResult,
@@ -61,16 +68,62 @@ function renderPaperclipEnvNote(env: Record<string, string>): string {
 
 function renderApiAccessNote(env: Record<string, string>): string {
   if (!hasNonEmptyEnvValue(env, "PAPERCLIP_API_URL") || !hasNonEmptyEnvValue(env, "PAPERCLIP_API_KEY")) return "";
+  const expectedAgentId = env.PAPERCLIP_AGENT_ID || "<expected-agent-id>";
+  const expectedAgentName = env.PAPERCLIP_AGENT_NAME || "<expected-agent-name>";
   return [
     "Paperclip API access note:",
-    "Use run_shell_command with curl to make Paperclip API requests.",
+    "This adapter executes fenced bash blocks. Use bash with curl for Paperclip API requests instead of structured tool calls.",
+    "Identity preflight (required before checkout, review, or status updates):",
+    "```bash",
+    `curl -s -H "Authorization: Bearer $PAPERCLIP_API_KEY" "$PAPERCLIP_API_URL/api/agents/me"`,
+    "```",
+    `  Confirm the response id is ${expectedAgentId} and the response name is ${expectedAgentName}. If not, stop and report an identity mismatch.`,
     "GET example:",
-    `  run_shell_command({ command: "curl -s -H \\"Authorization: Bearer $PAPERCLIP_API_KEY\\" \\"$PAPERCLIP_API_URL/api/agents/me\\"" })`,
+    "```bash",
+    `curl -s -H "Authorization: Bearer $PAPERCLIP_API_KEY" "$PAPERCLIP_API_URL/api/agents/me"`,
+    "```",
     "POST/PATCH example:",
-    `  run_shell_command({ command: "curl -s -X POST -H \\"Authorization: Bearer $PAPERCLIP_API_KEY\\" -H 'Content-Type: application/json' -H \\"X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID\\" -d '{...}' \\"$PAPERCLIP_API_URL/api/issues/{id}/checkout\\"" })`,
+    "```bash",
+    `curl -s -X POST -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H 'Content-Type: application/json' -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -d '{...}' "$PAPERCLIP_API_URL/api/issues/{id}/checkout"`,
+    "```",
+    "Gemini local tooling constraint:",
+    "Do not call structured tools like run_shell_command, activate_skill, generalist, get_internal_docs, list_files, or read_file for filesystem/API work.",
+    "Use bash blocks with commands like cat, sed, rg, find, jq, and curl instead.",
     "",
     "",
   ].join("\n");
+}
+
+function normalizeModelId(value: string): string {
+  return value.trim();
+}
+
+function uniqueModelIds(values: string[]): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const rawValue of values) {
+    const value = normalizeModelId(rawValue);
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    unique.push(value);
+  }
+  return unique;
+}
+
+function resolveFallbackModels(primaryModel: string, configuredFallbacks: string[]): string[] {
+  const explicitFallbacks = uniqueModelIds(configuredFallbacks);
+  if (explicitFallbacks.length > 0) return explicitFallbacks.filter((value) => value !== primaryModel);
+
+  switch (primaryModel) {
+    case DEFAULT_GEMINI_LOCAL_MODEL:
+      return ["gemini-2.5-pro", "gemini-2.5-flash"];
+    case "gemini-3.1-pro-preview":
+      return ["gemini-2.5-pro", "gemini-2.5-flash"];
+    case "gemini-3-flash-preview":
+      return ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
+    default:
+      return [];
+  }
 }
 
 function geminiSkillsHome(): string {
@@ -136,8 +189,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     "You are agent {{agent.id}} ({{agent.name}}). Continue your Paperclip work.",
   );
   const command = asString(config.command, "gemini");
-  const model = asString(config.model, DEFAULT_GEMINI_LOCAL_MODEL).trim();
+  const model = normalizeModelId(asString(config.model, DEFAULT_GEMINI_LOCAL_MODEL));
+  const configuredFallbackModels = asStringArray(config.fallbackModels).map(normalizeModelId).filter(Boolean);
+  const fallbackModels = resolveFallbackModels(model, configuredFallbackModels);
   const sandbox = asBoolean(config.sandbox, false);
+  const explicitApprovalMode = asString(config.approvalMode, "").trim().toLowerCase();
+  const inferredApprovalMode = explicitApprovalMode
+    || (asBoolean(config.yolo, false)
+      ? "yolo"
+      : asString(context.wakeSource, "").trim().toLowerCase() === "timer"
+        ? "yolo"
+        : "default");
 
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -159,8 +221,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   await ensureGeminiSkillsInjected(onLog);
 
   const envConfig = parseObject(config.env);
+  const normalizedEnvConfig = normalizeAdapterEnvBindings(config.env);
   const hasExplicitApiKey =
-    typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
+    resolveAdapterEnvString(envConfig.PAPERCLIP_API_KEY).trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
   const wakeTaskId =
@@ -198,14 +261,33 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (workspaceRepoUrl) env.PAPERCLIP_WORKSPACE_REPO_URL = workspaceRepoUrl;
   if (workspaceRepoRef) env.PAPERCLIP_WORKSPACE_REPO_REF = workspaceRepoRef;
   if (agentHome) env.AGENT_HOME = agentHome;
+  env.PAPERCLIP_AGENT_NAME = agent.name;
   if (workspaceHints.length > 0) env.PAPERCLIP_WORKSPACES_JSON = JSON.stringify(workspaceHints);
 
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
+  for (const [key, value] of Object.entries(normalizedEnvConfig)) {
+    env[key] = value;
   }
-  if (!hasExplicitApiKey && authToken) {
-    env.PAPERCLIP_API_KEY = authToken;
-  }
+  const paperclipApiKeyMode = resolvePaperclipApiKeyMode(config.paperclipApiKeyMode, "prefer_run_jwt");
+  await applyPaperclipAuthPreference({
+    env,
+    authToken,
+    hasExplicitApiKey,
+    paperclipApiKeyMode,
+    adapterLabel: "gemini_local",
+    onLog,
+  });
+  const explicitPaperclipResumeKey = buildExplicitPaperclipResumeKey({
+    env,
+    paperclipApiKeyMode,
+    hasExplicitApiKey,
+  });
+  await verifyPaperclipAgentIdentity({
+    env,
+    expectedAgentId: agent.id,
+    expectedAgentName: agent.name,
+    adapterLabel: "gemini_local",
+    onLog,
+  });
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -226,14 +308,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+  const runtimeSessionResumeKey = asString(runtimeSessionParams.paperclipResumeKey, "");
   const canResumeSession =
     runtimeSessionId.length > 0 &&
-    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd));
+    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd)) &&
+    (!explicitPaperclipResumeKey || runtimeSessionResumeKey === explicitPaperclipResumeKey);
   const sessionId = canResumeSession ? runtimeSessionId : null;
   if (runtimeSessionId && !canResumeSession) {
+    const resumeReason =
+      explicitPaperclipResumeKey && runtimeSessionResumeKey !== explicitPaperclipResumeKey
+        ? `saved explicit auth identity "${runtimeSessionResumeKey || "missing"}" does not match current explicit auth identity`
+        : `saved cwd "${runtimeSessionCwd}" does not match "${cwd}"`;
     await onLog(
       "stderr",
-      `[paperclip] Gemini session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${cwd}".\n`,
+      `[paperclip] Gemini session "${runtimeSessionId}" will not be resumed because ${resumeReason}.\n`,
     );
   }
 
@@ -259,9 +347,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
     }
   }
-  const commandNotes = (() => {
-    const notes: string[] = ["Prompt is passed to Gemini as the final positional argument."];
-    notes.push("Added --approval-mode yolo for unattended execution.");
+  const baseCommandNotes = (() => {
+    const notes: string[] = ["Prompt is piped to Gemini via stdin to avoid yargs arg-parsing issues."];
+    if (inferredApprovalMode === "default") {
+      notes.push("Using Gemini default approval mode for manual/debuggable execution.");
+    } else {
+      notes.push(`Added --approval-mode ${inferredApprovalMode} for this run.`);
+    }
+    if (authToken && paperclipApiKeyMode !== "prefer_explicit") {
+      notes.push("Per-run Paperclip JWT takes precedence over any explicit PAPERCLIP_API_KEY.");
+    }
     if (!instructionsFilePath) return notes;
     if (instructionsPrefix.length > 0) {
       notes.push(
@@ -311,32 +406,42 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     heartbeatPromptChars: renderedPrompt.length,
   };
 
-  const buildArgs = (resumeSessionId: string | null) => {
+  const buildArgs = (resumeSessionId: string | null, selectedModel: string) => {
     const args = ["--output-format", "stream-json"];
     if (resumeSessionId) args.push("--resume", resumeSessionId);
-    if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
-    args.push("--approval-mode", "yolo");
+    if (selectedModel && selectedModel !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", selectedModel);
+    if (inferredApprovalMode && inferredApprovalMode !== "default") {
+      args.push("--approval-mode", inferredApprovalMode);
+    }
     if (sandbox) {
       args.push("--sandbox");
     } else {
       args.push("--sandbox=none");
     }
     if (extraArgs.length > 0) args.push(...extraArgs);
-    args.push(prompt);
     return args;
   };
 
-  const runAttempt = async (resumeSessionId: string | null) => {
-    const args = buildArgs(resumeSessionId);
+  const runAttempt = async (resumeSessionId: string | null, selectedModel: string, retryReason: string | null) => {
+    const args = buildArgs(resumeSessionId, selectedModel);
+    const commandNotes = [
+      ...baseCommandNotes,
+      `Gemini selected model for this attempt: ${selectedModel}`,
+      `Gemini session mode for this attempt: ${resumeSessionId ? "resume" : "fresh"}`,
+      ...(retryReason ? [`Retry reason: ${retryReason}`] : []),
+    ];
+    await onLog(
+      "stderr",
+      `[paperclip] Gemini attempt using model "${selectedModel}" (${resumeSessionId ? `resume ${resumeSessionId}` : "fresh session"}).\n`,
+    );
+    await onLog("stderr", `[paperclip-debug] gemini args: ${JSON.stringify(args)} (prompt via stdin, ${prompt.length} chars)\n`);
     if (onMeta) {
       await onMeta({
         adapterType: "gemini_local",
         command,
         cwd,
         commandNotes,
-        commandArgs: args.map((value, index) => (
-          index === args.length - 1 ? `<prompt ${prompt.length} chars>` : value
-        )),
+        commandArgs: [...args, `<prompt via stdin, ${prompt.length} chars>`],
         env: redactEnvForLogs(env),
         prompt,
         promptMetrics,
@@ -350,8 +455,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       timeoutSec,
       graceSec,
       onLog,
+      stdin: prompt,
     });
     return {
+      selectedModel,
       proc,
       parsed: parseGeminiJsonl(proc.stdout),
     };
@@ -359,6 +466,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const toResult = (
     attempt: {
+      selectedModel: string;
       proc: {
         exitCode: number | null;
         signal: string | null;
@@ -370,6 +478,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     },
     clearSessionOnMissingSession = false,
     isRetry = false,
+    attemptedModels: string[] = [],
   ): AdapterExecutionResult => {
     const authMeta = detectGeminiAuthRequired({
       parsed: attempt.parsed.resultEvent,
@@ -396,9 +505,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ?? (canFallbackToRuntimeSession ? (runtimeSessionId ?? runtime.sessionId ?? null) : null);
     const resolvedSessionParams = resolvedSessionId
       ? ({
-        sessionId: resolvedSessionId,
-        cwd,
-        ...(workspaceId ? { workspaceId } : {}),
+      sessionId: resolvedSessionId,
+      cwd,
+      ...(explicitPaperclipResumeKey ? { paperclipResumeKey: explicitPaperclipResumeKey } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
         ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
         ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
       } as Record<string, unknown>)
@@ -413,6 +523,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       structuredFailure ||
       stderrLine ||
       `Gemini exited with code ${attempt.proc.exitCode ?? -1}`;
+    const resolvedModel = attempt.parsed.model || attempt.selectedModel || model;
 
     return {
       exitCode: attempt.proc.exitCode,
@@ -426,9 +537,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       sessionDisplayId: resolvedSessionId,
       provider: "google",
       biller: "google",
-      model,
+      model: resolvedModel,
       billingType,
       costUsd: attempt.parsed.costUsd,
+      errorMeta: attemptedModels.length > 1 ? { attemptedModels } : undefined,
       resultJson: attempt.parsed.resultEvent ?? {
         stdout: attempt.proc.stdout,
         stderr: attempt.proc.stderr,
@@ -439,20 +551,51 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     };
   };
 
-  const initial = await runAttempt(sessionId);
+  const attemptedModels: string[] = [];
+  let attemptedFreshAfterStaleSession = false;
+  let finalAttempt = await runAttempt(sessionId, model, null);
+  attemptedModels.push(model);
+
   if (
     sessionId &&
-    !initial.proc.timedOut &&
-    (initial.proc.exitCode ?? 0) !== 0 &&
-    isGeminiUnknownSessionError(initial.proc.stdout, initial.proc.stderr)
+    !finalAttempt.proc.timedOut &&
+    (finalAttempt.proc.exitCode ?? 0) !== 0 &&
+    isGeminiUnknownSessionError(finalAttempt.proc.stdout, finalAttempt.proc.stderr)
   ) {
     await onLog(
       "stderr",
       `[paperclip] Gemini resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
     );
-    const retry = await runAttempt(null);
-    return toResult(retry, true, true);
+    attemptedFreshAfterStaleSession = true;
+    finalAttempt = await runAttempt(null, model, `stale resume session "${sessionId}"`);
+    attemptedModels.push(model);
   }
 
-  return toResult(initial);
+  const isCapacityFailure = (attempt: typeof finalAttempt) =>
+    !attempt.proc.timedOut &&
+    (attempt.proc.exitCode ?? 0) !== 0 &&
+    detectGeminiCapacityExhausted({
+      parsed: attempt.parsed.resultEvent,
+      stdout: attempt.proc.stdout,
+      stderr: attempt.proc.stderr,
+    }).capacityExhausted;
+
+  if (isCapacityFailure(finalAttempt) && fallbackModels.length > 0) {
+    for (const fallbackModel of fallbackModels) {
+      await onLog(
+        "stderr",
+        `[paperclip] Gemini model "${finalAttempt.selectedModel}" hit capacity limits; retrying with fallback model "${fallbackModel}" using a fresh session.\n`,
+      );
+      finalAttempt = await runAttempt(null, fallbackModel, `capacity exhaustion for "${finalAttempt.selectedModel}"`);
+      attemptedModels.push(fallbackModel);
+      if (!isCapacityFailure(finalAttempt)) break;
+    }
+  }
+
+  return toResult(
+    finalAttempt,
+    attemptedFreshAfterStaleSession,
+    attemptedModels.length > 1,
+    attemptedModels,
+  );
 }

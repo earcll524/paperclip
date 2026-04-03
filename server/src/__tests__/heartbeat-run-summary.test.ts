@@ -11,6 +11,17 @@ describe("summarizeHeartbeatRunResultJson", () => {
       total_cost_usd: 1.23,
       cost_usd: 0.45,
       costUsd: 0.67,
+      continuity: {
+        status: "success_no_mutation_with_open_work",
+        explicitIssueId: "issue-1",
+        assignedOpenIssueCount: 2,
+        assignedOpenIssueIds: ["issue-1", "issue-2"],
+        boardMutationDetected: false,
+        hadExplicitIssueContext: true,
+        operatorMode: true,
+        recentNoMutationCount: 2,
+        repeatedWithinLookback: true,
+      },
       nested: { ignored: true },
     });
 
@@ -22,6 +33,17 @@ describe("summarizeHeartbeatRunResultJson", () => {
       total_cost_usd: 1.23,
       cost_usd: 0.45,
       costUsd: 0.67,
+      continuity: {
+        status: "success_no_mutation_with_open_work",
+        explicitIssueId: "issue-1",
+        assignedOpenIssueCount: 2,
+        assignedOpenIssueIds: ["issue-1", "issue-2"],
+        boardMutationDetected: false,
+        hadExplicitIssueContext: true,
+        operatorMode: true,
+        recentNoMutationCount: 2,
+        repeatedWithinLookback: true,
+      },
     });
   });
 

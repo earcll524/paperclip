@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +13,7 @@ const payload = {
   argv: process.argv.slice(2),
   prompt: fs.readFileSync(0, "utf8"),
   codexHome: process.env.CODEX_HOME || null,
+  paperclipApiKey: process.env.PAPERCLIP_API_KEY || null,
   paperclipEnvKeys: Object.keys(process.env)
     .filter((key) => key.startsWith("PAPERCLIP_"))
     .sort(),
@@ -32,6 +33,7 @@ type CapturePayload = {
   argv: string[];
   prompt: string;
   codexHome: string | null;
+  paperclipApiKey: string | null;
   paperclipEnvKeys: string[];
 };
 
@@ -41,6 +43,34 @@ type LogEntry = {
 };
 
 describe("codex execute", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const authHeader =
+          init?.headers && typeof Headers !== "undefined"
+            ? new Headers(init.headers).get("authorization")
+            : null;
+        const token = authHeader?.replace(/^Bearer\s+/i, "") ?? "";
+        const agentId = token === "pcp_explicit_qa_key" ? "agent-qa" : "agent-1";
+        return new Response(
+          JSON.stringify({
+            id: agentId,
+            name: agentId === "agent-qa" ? "QA Reviewer" : "Codex Coder",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("uses a worktree-isolated CODEX_HOME while preserving shared auth and config", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-"));
     const workspace = path.join(root, "workspace");
@@ -222,6 +252,67 @@ describe("codex execute", () => {
       else process.env.PAPERCLIP_IN_WORKTREE = previousPaperclipInWorktree;
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("starts a fresh session when prefer_explicit auth has no matching saved resume key", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-explicit-auth-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFakeCodexCommand(commandPath);
+
+    try {
+      const result = await execute({
+        runId: "run-3",
+        agent: {
+          id: "agent-qa",
+          companyId: "company-1",
+          name: "QA Reviewer",
+          adapterType: "codex_local",
+          adapterConfig: {},
+        },
+        runtime: {
+          sessionId: "old-session",
+          sessionParams: {
+            sessionId: "old-session",
+            cwd: workspace,
+          },
+          sessionDisplayId: "old-session",
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          paperclipApiKeyMode: "prefer_explicit",
+          env: {
+            PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+            PAPERCLIP_API_KEY: {
+              type: "plain",
+              value: "pcp_explicit_qa_key",
+            },
+          },
+          promptTemplate: "Follow the paperclip heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.argv).toEqual(expect.arrayContaining(["exec", "--json", "-"]));
+      expect(capture.argv).not.toEqual(expect.arrayContaining(["resume", "old-session"]));
+      expect(capture.paperclipApiKey).toBe("pcp_explicit_qa_key");
+      expect(result.sessionParams).toMatchObject({
+        cwd: workspace,
+        paperclipResumeKey: expect.stringMatching(/^paperclip-explicit-/),
+      });
+    } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
   });

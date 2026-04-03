@@ -10,14 +10,21 @@ import {
   parseObject,
   buildPaperclipEnv,
   joinPromptSections,
+  resolvePaperclipApiKeyMode,
+  resolveAdapterEnvString,
+  normalizeAdapterEnvBindings,
+  buildExplicitPaperclipResumeKey,
+  applyPaperclipAuthPreference,
   redactEnvForLogs,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
   renderTemplate,
   runChildProcess,
+  verifyPaperclipAgentIdentity,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isOpenCodeUnknownSessionError, parseOpenCodeJsonl } from "./parse.js";
+import { buildFireworksAffinitySeed, buildFireworksAffinitySeedPreview } from "./fireworks-affinity.js";
 import { ensureOpenCodeModelConfiguredAndAvailable } from "./models.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -118,14 +125,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   await ensureOpenCodeSkillsInjected(onLog);
 
   const envConfig = parseObject(config.env);
+  const normalizedEnvConfig = normalizeAdapterEnvBindings(config.env);
+  const explicitFireworksAffinitySeed = resolveAdapterEnvString(envConfig.OPENCODE_FIREWORKS_AFFINITY_SEED).trim();
   const hasExplicitApiKey =
-    typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
+    resolveAdapterEnvString(envConfig.PAPERCLIP_API_KEY).trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
-  const wakeTaskId =
-    (typeof context.taskId === "string" && context.taskId.trim().length > 0 && context.taskId.trim()) ||
-    (typeof context.issueId === "string" && context.issueId.trim().length > 0 && context.issueId.trim()) ||
-    null;
+  const taskId = typeof context.taskId === "string" && context.taskId.trim().length > 0 ? context.taskId.trim() : null;
+  const issueId =
+    typeof context.issueId === "string" && context.issueId.trim().length > 0 ? context.issueId.trim() : null;
+  const wakeTaskId = taskId || issueId || null;
   const wakeReason =
     typeof context.wakeReason === "string" && context.wakeReason.trim().length > 0
       ? context.wakeReason.trim()
@@ -159,12 +168,49 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (agentHome) env.AGENT_HOME = agentHome;
   if (workspaceHints.length > 0) env.PAPERCLIP_WORKSPACES_JSON = JSON.stringify(workspaceHints);
 
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
+  for (const [key, value] of Object.entries(normalizedEnvConfig)) {
+    env[key] = value;
   }
-  if (!hasExplicitApiKey && authToken) {
-    env.PAPERCLIP_API_KEY = authToken;
-  }
+
+  const derivedFireworksAffinity = buildFireworksAffinitySeed({
+    taskId,
+    issueId,
+    linkedIssueIds,
+    workspaceId,
+    agentId: agent.id,
+    cwd,
+  });
+  const fireworksAffinitySeed = explicitFireworksAffinitySeed || derivedFireworksAffinity.seed;
+  const fireworksAffinitySource = explicitFireworksAffinitySeed ? "explicit_env" : derivedFireworksAffinity.source;
+  const fireworksAffinityPreview = buildFireworksAffinitySeedPreview(fireworksAffinitySeed);
+  env.OPENCODE_FIREWORKS_AFFINITY_SEED = fireworksAffinitySeed;
+
+  await onLog(
+    "stderr",
+    `[paperclip] OpenCode Fireworks affinity seed source=${fireworksAffinitySource} preview=${fireworksAffinityPreview}\n`,
+  );
+
+  const paperclipApiKeyMode = resolvePaperclipApiKeyMode(config.paperclipApiKeyMode, "prefer_run_jwt");
+  await applyPaperclipAuthPreference({
+    env,
+    authToken,
+    hasExplicitApiKey,
+    paperclipApiKeyMode,
+    adapterLabel: "opencode_local",
+    onLog,
+  });
+  const explicitPaperclipResumeKey = buildExplicitPaperclipResumeKey({
+    env,
+    paperclipApiKeyMode,
+    hasExplicitApiKey,
+  });
+  await verifyPaperclipAgentIdentity({
+    env,
+    expectedAgentId: agent.id,
+    expectedAgentName: agent.name,
+    adapterLabel: "opencode_local",
+    onLog,
+  });
   const runtimeEnv = Object.fromEntries(
     Object.entries(ensurePathInEnv({ ...process.env, ...env })).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -190,14 +236,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+  const runtimeSessionResumeKey = asString(runtimeSessionParams.paperclipResumeKey, "");
   const canResumeSession =
     runtimeSessionId.length > 0 &&
-    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd));
+    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd)) &&
+    (!explicitPaperclipResumeKey || runtimeSessionResumeKey === explicitPaperclipResumeKey);
   const sessionId = canResumeSession ? runtimeSessionId : null;
   if (runtimeSessionId && !canResumeSession) {
+    const resumeReason =
+      explicitPaperclipResumeKey && runtimeSessionResumeKey !== explicitPaperclipResumeKey
+        ? `saved explicit auth identity "${runtimeSessionResumeKey || "missing"}" does not match current explicit auth identity`
+        : `saved cwd "${runtimeSessionCwd}" does not match "${cwd}"`;
     await onLog(
       "stderr",
-      `[paperclip] OpenCode session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${cwd}".\n`,
+      `[paperclip] OpenCode session "${runtimeSessionId}" will not be resumed because ${resumeReason}.\n`,
     );
   }
 
@@ -239,6 +291,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       `Configured instructionsFilePath ${resolvedInstructionsFilePath}, but file could not be read; continuing without injected instructions.`,
     ];
   })();
+  commandNotes.push(`paperclipApiKeyMode=${paperclipApiKeyMode}`);
+  commandNotes.push(`fireworksAffinity=${fireworksAffinitySource}:${fireworksAffinityPreview}`);
 
   const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
   const templateData = {
@@ -333,9 +387,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       (clearSessionOnMissingSession ? null : runtimeSessionId ?? runtime.sessionId ?? null);
     const resolvedSessionParams = resolvedSessionId
       ? ({
-          sessionId: resolvedSessionId,
-          cwd,
-          ...(workspaceId ? { workspaceId } : {}),
+      sessionId: resolvedSessionId,
+      cwd,
+      ...(explicitPaperclipResumeKey ? { paperclipResumeKey: explicitPaperclipResumeKey } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)

@@ -17,9 +17,13 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(record.cwd) ??
       readNonEmptyString(record.workdir) ??
       readNonEmptyString(record.folder);
+    const paperclipResumeKey =
+      readNonEmptyString(record.paperclipResumeKey) ??
+      readNonEmptyString(record.paperclip_resume_key);
     return {
       sessionId,
       ...(cwd ? { cwd } : {}),
+      ...(paperclipResumeKey ? { paperclipResumeKey } : {}),
     };
   },
   serialize(params: Record<string, unknown> | null) {
@@ -33,9 +37,13 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(params.cwd) ??
       readNonEmptyString(params.workdir) ??
       readNonEmptyString(params.folder);
+    const paperclipResumeKey =
+      readNonEmptyString(params.paperclipResumeKey) ??
+      readNonEmptyString(params.paperclip_resume_key);
     return {
       sessionId,
       ...(cwd ? { cwd } : {}),
+      ...(paperclipResumeKey ? { paperclipResumeKey } : {}),
     };
   },
   getDisplayId(params: Record<string, unknown> | null) {

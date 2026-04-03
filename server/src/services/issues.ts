@@ -115,6 +115,68 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+type MentionableAgent = { id: string; name: string };
+
+export function findMentionedAgentIdsByName(body: string, agentsList: MentionableAgent[]): string[] {
+  if (!body || body.trim().length === 0 || agentsList.length === 0) return [];
+
+  const byName = agentsList
+    .map((agent) => ({
+      id: agent.id,
+      name: agent.name.trim(),
+    }))
+    .filter((agent) => agent.name.length > 0)
+    .sort((a, b) => b.name.length - a.name.length);
+  if (byName.length === 0) return [];
+
+  type MentionMatch = { id: string; start: number; end: number };
+  const matches: MentionMatch[] = [];
+  const wordBoundary = "A-Za-z0-9_";
+  for (const agent of byName) {
+    const namePattern = escapeRegex(agent.name).replace(/\s+/g, "\\s+");
+    const re = new RegExp(`(^|[^${wordBoundary}])@(${namePattern})(?=$|[^${wordBoundary}])`, "gim");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(body)) !== null) {
+      const prefix = m[1] ?? "";
+      const matchedName = m[2] ?? "";
+      const start = m.index + prefix.length;
+      const end = start + 1 + matchedName.length;
+      matches.push({ id: agent.id, start, end });
+    }
+  }
+
+  if (matches.length === 0) return [];
+
+  const uniqueBySpan = new Map<string, MentionMatch>();
+  for (const match of matches) {
+    const key = `${match.start}:${match.end}`;
+    if (!uniqueBySpan.has(key)) uniqueBySpan.set(key, match);
+  }
+  const ordered = [...uniqueBySpan.values()].sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    return (b.end - b.start) - (a.end - a.start);
+  });
+
+  const selected: MentionMatch[] = [];
+  for (const candidate of ordered) {
+    const overlaps = selected.some((picked) => candidate.start < picked.end && picked.start < candidate.end);
+    if (!overlaps) selected.push(candidate);
+  }
+
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const selectedMatch of selected) {
+    if (seen.has(selectedMatch.id)) continue;
+    seen.add(selectedMatch.id);
+    ids.push(selectedMatch.id);
+  }
+  return ids;
+}
+
 function touchedByUserCondition(companyId: string, userId: string) {
   return sql<boolean>`
     (
@@ -499,10 +561,13 @@ export function issueService(db: Db) {
         )
       `;
       if (filters?.status) {
-        const statuses = filters.status.split(",").map((s) => s.trim());
-        conditions.push(statuses.length === 1 ? eq(issues.status, statuses[0]) : inArray(issues.status, statuses));
+        const rawStatus = filters.status;
+        const statuses = (Array.isArray(rawStatus) ? rawStatus : rawStatus.split(",")).map((s: string) => s.trim()).filter(Boolean);
+        if (statuses.length > 0) {
+          conditions.push(statuses.length === 1 ? eq(issues.status, statuses[0]) : inArray(issues.status, statuses));
+        }
       }
-      if (filters?.assigneeAgentId) {
+      if (filters?.assigneeAgentId && filters.assigneeAgentId !== "null" && filters.assigneeAgentId !== "undefined") {
         conditions.push(eq(issues.assigneeAgentId, filters.assigneeAgentId));
       }
       if (filters?.assigneeUserId) {
@@ -617,7 +682,7 @@ export function issueService(db: Db) {
         unreadForUserCondition(companyId, userId),
       ];
       if (status) {
-        const statuses = status.split(",").map((s) => s.trim()).filter(Boolean);
+        const statuses = (Array.isArray(status) ? status : status.split(",")).map((s: string) => s.trim()).filter(Boolean);
         if (statuses.length === 1) {
           conditions.push(eq(issues.status, statuses[0]));
         } else if (statuses.length > 1) {
@@ -1443,14 +1508,9 @@ export function issueService(db: Db) {
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {
-      const re = /\B@([^\s@,!?.]+)/g;
-      const tokens = new Set<string>();
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(body)) !== null) tokens.add(m[1].toLowerCase());
-      if (tokens.size === 0) return [];
       const rows = await db.select({ id: agents.id, name: agents.name })
         .from(agents).where(eq(agents.companyId, companyId));
-      return rows.filter(a => tokens.has(a.name.toLowerCase())).map(a => a.id);
+      return findMentionedAgentIdsByName(body, rows);
     },
 
     findMentionedProjectIds: async (issueId: string) => {

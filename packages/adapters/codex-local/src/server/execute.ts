@@ -8,6 +8,8 @@ import {
   asBoolean,
   asStringArray,
   parseObject,
+  normalizeAdapterEnvBindings,
+  resolveAdapterEnvString,
   buildPaperclipEnv,
   redactEnvForLogs,
   ensureAbsoluteDirectory,
@@ -18,7 +20,11 @@ import {
   removeMaintainerOnlySkillSymlinks,
   renderTemplate,
   joinPromptSections,
+  resolvePaperclipApiKeyMode,
+  buildExplicitPaperclipResumeKey,
+  applyPaperclipAuthPreference,
   runChildProcess,
+  verifyPaperclipAgentIdentity,
 } from "@paperclipai/adapter-utils/server-utils";
 import { parseCodexJsonl, isCodexUnknownSessionError } from "./parse.js";
 import { pathExists, prepareWorktreeCodexHome, resolveCodexHomeDir } from "./codex-home.js";
@@ -216,9 +222,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
   const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   const envConfig = parseObject(config.env);
+  const normalizedEnvConfig = normalizeAdapterEnvBindings(config.env);
   const configuredCodexHome =
-    typeof envConfig.CODEX_HOME === "string" && envConfig.CODEX_HOME.trim().length > 0
-      ? path.resolve(envConfig.CODEX_HOME.trim())
+    resolveAdapterEnvString(envConfig.CODEX_HOME).trim().length > 0
+      ? path.resolve(resolveAdapterEnvString(envConfig.CODEX_HOME).trim())
       : null;
   await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
   const preparedWorktreeCodexHome =
@@ -229,7 +236,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     effectiveCodexHome ? { skillsHome: path.join(effectiveCodexHome, "skills") } : {},
   );
   const hasExplicitApiKey =
-    typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
+    resolveAdapterEnvString(envConfig.PAPERCLIP_API_KEY).trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   if (effectiveCodexHome) {
     env.CODEX_HOME = effectiveCodexHome;
@@ -315,12 +322,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (runtimePrimaryUrl) {
     env.PAPERCLIP_RUNTIME_PRIMARY_URL = runtimePrimaryUrl;
   }
-  for (const [k, v] of Object.entries(envConfig)) {
-    if (typeof v === "string") env[k] = v;
+  for (const [k, v] of Object.entries(normalizedEnvConfig)) {
+    env[k] = v;
   }
-  if (!hasExplicitApiKey && authToken) {
-    env.PAPERCLIP_API_KEY = authToken;
-  }
+  const paperclipApiKeyMode = resolvePaperclipApiKeyMode(config.paperclipApiKeyMode, "prefer_run_jwt");
+  await applyPaperclipAuthPreference({
+    env,
+    authToken,
+    hasExplicitApiKey,
+    paperclipApiKeyMode,
+    adapterLabel: "codex_local",
+    onLog,
+  });
+  const explicitPaperclipResumeKey = buildExplicitPaperclipResumeKey({
+    env,
+    paperclipApiKeyMode,
+    hasExplicitApiKey,
+  });
+  await verifyPaperclipAgentIdentity({
+    env,
+    expectedAgentId: agent.id,
+    expectedAgentName: agent.name,
+    adapterLabel: "codex_local",
+    onLog,
+  });
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -341,14 +366,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+  const runtimeSessionResumeKey = asString(runtimeSessionParams.paperclipResumeKey, "");
   const canResumeSession =
     runtimeSessionId.length > 0 &&
-    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd));
+    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd)) &&
+    (!explicitPaperclipResumeKey || runtimeSessionResumeKey === explicitPaperclipResumeKey);
   const sessionId = canResumeSession ? runtimeSessionId : null;
   if (runtimeSessionId && !canResumeSession) {
+    const resumeReason =
+      explicitPaperclipResumeKey && runtimeSessionResumeKey !== explicitPaperclipResumeKey
+        ? `saved explicit auth identity "${runtimeSessionResumeKey || "missing"}" does not match current explicit auth identity`
+        : `saved cwd "${runtimeSessionCwd}" does not match "${cwd}"`;
     await onLog(
       "stderr",
-      `[paperclip] Codex session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${cwd}".\n`,
+      `[paperclip] Codex session "${runtimeSessionId}" will not be resumed because ${resumeReason}.\n`,
     );
   }
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
@@ -387,6 +418,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       `Configured instructionsFilePath ${instructionsFilePath}, but file could not be read; continuing without injected instructions.`,
     ];
   })();
+  commandNotes.push(`paperclipApiKeyMode=${paperclipApiKeyMode}`);
   const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
   const templateData = {
     agentId: agent.id,
@@ -494,6 +526,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? ({
         sessionId: resolvedSessionId,
         cwd,
+        ...(explicitPaperclipResumeKey ? { paperclipResumeKey: explicitPaperclipResumeKey } : {}),
         ...(workspaceId ? { workspaceId } : {}),
         ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
         ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),

@@ -46,7 +46,7 @@ POST /api/issues/{issueId}/comments
 { "body": "@EngineeringLead I need a review on this implementation." }
 ```
 
-The name must match the agent's `name` field exactly (case-insensitive). This triggers a heartbeat for the mentioned agent.
+The name must match the agent's `name` field exactly (case-insensitive), including multi-word names like `@QA Reviewer`. This triggers a heartbeat for the mentioned agent.
 
 @-mentions also work inside the `comment` field of `PATCH /api/issues/{issueId}`.
 

@@ -5,10 +5,11 @@ import type {
 } from "@paperclipai/adapter-utils";
 import {
   asString,
-  parseObject,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
+  normalizeAdapterEnvBindings,
+  parseObject,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
@@ -76,11 +77,7 @@ export async function testEnvironment(
     });
   }
 
-  const envConfig = parseObject(config.env);
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
-  }
+  const env = normalizeAdapterEnvBindings(config.env);
   const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...env }));
 
   const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");

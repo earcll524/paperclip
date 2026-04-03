@@ -7,14 +7,16 @@ import {
   asString,
   asBoolean,
   asStringArray,
-  parseObject,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
+  normalizeAdapterEnvBindings,
+  parseObject,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import path from "node:path";
 import { parseCodexJsonl } from "./parse.js";
+import { readCodexAuthInfo } from "./quota.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -75,11 +77,7 @@ export async function testEnvironment(
     });
   }
 
-  const envConfig = parseObject(config.env);
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
-  }
+  const env = normalizeAdapterEnvBindings(config.env);
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   try {
     await ensureCommandResolvable(command, cwd, runtimeEnv);
@@ -99,6 +97,7 @@ export async function testEnvironment(
 
   const configOpenAiKey = env.OPENAI_API_KEY;
   const hostOpenAiKey = process.env.OPENAI_API_KEY;
+  const codexAuthInfo = await readCodexAuthInfo();
   if (isNonEmpty(configOpenAiKey) || isNonEmpty(hostOpenAiKey)) {
     const source = isNonEmpty(configOpenAiKey) ? "adapter config env" : "server environment";
     checks.push({
@@ -106,6 +105,18 @@ export async function testEnvironment(
       level: "info",
       message: "OPENAI_API_KEY is set for Codex authentication.",
       detail: `Detected in ${source}.`,
+    });
+  } else if (codexAuthInfo) {
+    const detailParts = [
+      codexAuthInfo.email,
+      codexAuthInfo.planType ? `plan=${codexAuthInfo.planType}` : null,
+      codexAuthInfo.lastRefresh ? `refreshed=${codexAuthInfo.lastRefresh}` : null,
+    ].filter((value): value is string => typeof value === "string" && value.length > 0);
+    checks.push({
+      code: "codex_local_auth_present",
+      level: "info",
+      message: "Codex local auth session detected via auth.json.",
+      ...(detailParts.length > 0 ? { detail: detailParts.join(" | ") } : {}),
     });
   } else {
     checks.push({

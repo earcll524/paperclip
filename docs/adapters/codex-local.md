@@ -8,7 +8,7 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 ## Prerequisites
 
 - Codex CLI installed (`codex` command available)
-- `OPENAI_API_KEY` set in the environment or agent config
+- `OPENAI_API_KEY` set in the environment/agent config, or local Codex OAuth/login already configured
 
 ## Configuration Fields
 
@@ -16,11 +16,18 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 |-------|------|----------|-------------|
 | `cwd` | string | Yes | Working directory for the agent process (absolute path; created automatically if missing when permissions allow) |
 | `model` | string | No | Model to use |
+| `paperclipApiKeyMode` | string | No | `prefer_run_jwt` (default) or `prefer_explicit` for legacy explicit `PAPERCLIP_API_KEY` behavior |
 | `promptTemplate` | string | No | Prompt used for all runs |
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill |
 | `dangerouslyBypassApprovalsAndSandbox` | boolean | No | Skip safety checks (dev only) |
+
+## Paperclip Identity Safety
+
+- Local Codex runs now default to `paperclipApiKeyMode=prefer_run_jwt`.
+- If a per-run JWT is available, it overrides explicit `PAPERCLIP_API_KEY` values unless `prefer_explicit` is set.
+- Before each run, the adapter performs `GET /api/agents/me` and fails fast if the authenticated identity does not match the intended agent.
 
 ## Session Persistence
 

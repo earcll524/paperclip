@@ -7,7 +7,7 @@ function collectMessageText(message: unknown): string[] {
   }
 
   const record = parseObject(message);
-  const direct = asString(record.text, "").trim();
+  const direct = asString(record.text, "").trim() || asString(record.content, "").trim();
   const lines: string[] = direct ? [direct] : [];
   const content = Array.isArray(record.content) ? record.content : [];
 
@@ -70,10 +70,16 @@ function accumulateUsage(
     source.output_tokens,
     asNumber(source.outputTokens, asNumber(source.candidatesTokenCount, 0)),
   );
+
+  const stats = parseObject(source.stats);
+  target.inputTokens += asNumber(stats.input_tokens, asNumber(stats.inputTokens, 0));
+  target.cachedInputTokens += asNumber(stats.cached, asNumber(stats.cachedInputTokens, 0));
+  target.outputTokens += asNumber(stats.output_tokens, asNumber(stats.outputTokens, 0));
 }
 
 export function parseGeminiJsonl(stdout: string) {
   let sessionId: string | null = null;
+  let model: string | null = null;
   const messages: string[] = [];
   let errorMessage: string | null = null;
   let costUsd: number | null = null;
@@ -97,9 +103,10 @@ export function parseGeminiJsonl(stdout: string) {
 
     const type = asString(event.type, "").trim();
 
-    if (type === "assistant") {
-      messages.push(...collectMessageText(event.message));
-      const messageObj = parseObject(event.message);
+    if (type === "assistant" || (type === "message" && asString(event.role, "").trim() === "assistant")) {
+      const messagePayload = Object.prototype.hasOwnProperty.call(event, "message") ? event.message : event;
+      messages.push(...collectMessageText(messagePayload));
+      const messageObj = parseObject(messagePayload);
       const content = Array.isArray(messageObj.content) ? messageObj.content : [];
       for (const partRaw of content) {
         const part = parseObject(partRaw);
@@ -123,7 +130,7 @@ export function parseGeminiJsonl(stdout: string) {
 
     if (type === "result") {
       resultEvent = event;
-      accumulateUsage(usage, event.usage ?? event.usageMetadata);
+      accumulateUsage(usage, event.usage ?? event.usageMetadata ?? event.stats);
       const resultText =
         asString(event.result, "").trim() ||
         asString(event.text, "").trim() ||
@@ -146,6 +153,10 @@ export function parseGeminiJsonl(stdout: string) {
 
     if (type === "system") {
       const subtype = asString(event.subtype, "").trim().toLowerCase();
+      if (subtype === "init") {
+        const initModel = asString(event.model, "").trim();
+        if (initModel) model = initModel;
+      }
       if (subtype === "error") {
         const text = asErrorText(event.error ?? event.message ?? event.detail).trim();
         if (text) errorMessage = text;
@@ -160,8 +171,8 @@ export function parseGeminiJsonl(stdout: string) {
       continue;
     }
 
-    if (type === "step_finish" || event.usage || event.usageMetadata) {
-      accumulateUsage(usage, event.usage ?? event.usageMetadata);
+    if (type === "step_finish" || event.usage || event.usageMetadata || event.stats) {
+      accumulateUsage(usage, event.usage ?? event.usageMetadata ?? event.stats);
       costUsd = asNumber(event.total_cost_usd, asNumber(event.cost_usd, asNumber(event.cost, costUsd ?? 0))) || costUsd;
       continue;
     }
@@ -169,6 +180,7 @@ export function parseGeminiJsonl(stdout: string) {
 
   return {
     sessionId,
+    model,
     summary: messages.join("\n\n").trim(),
     usage,
     costUsd,
@@ -185,7 +197,7 @@ export function isGeminiUnknownSessionError(stdout: string, stderr: string): boo
     .filter(Boolean)
     .join("\n");
 
-  return /unknown\s+session|session\s+.*\s+not\s+found|resume\s+.*\s+not\s+found|checkpoint\s+.*\s+not\s+found|cannot\s+resume|failed\s+to\s+resume/i.test(
+  return /unknown\s+session|invalid\s+session(?:\s+(?:identifier|id))?|error\s+resuming\s+session|session\s+.*\s+not\s+found|resume\s+.*\s+not\s+found|checkpoint\s+.*\s+not\s+found|cannot\s+resume|failed\s+to\s+resume/i.test(
     haystack,
   );
 }
@@ -246,6 +258,25 @@ export function detectGeminiAuthRequired(input: {
 
   const requiresAuth = messages.some((line) => GEMINI_AUTH_REQUIRED_RE.test(line));
   return { requiresAuth };
+}
+
+const GEMINI_CAPACITY_EXHAUSTED_RE =
+  /(?:no\s+capacity\s+available\s+for\s+model|model_capacity_exhausted|resource_exhausted)/i;
+
+export function detectGeminiCapacityExhausted(input: {
+  parsed: Record<string, unknown> | null;
+  stdout: string;
+  stderr: string;
+}): { capacityExhausted: boolean } {
+  const errors = extractGeminiErrorMessages(input.parsed ?? {});
+  const messages = [...errors, input.stdout, input.stderr]
+    .join("\n")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const capacityExhausted = messages.some((line) => GEMINI_CAPACITY_EXHAUSTED_RE.test(line));
+  return { capacityExhausted };
 }
 
 export function isGeminiTurnLimitResult(

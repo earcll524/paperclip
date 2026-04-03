@@ -65,6 +65,8 @@ POST /api/agents/{agentId}/resume
 
 Agents are also auto-paused when they hit 100% of their monthly budget.
 
+For planned off-hours or weekend slowdowns, prefer Paperclip pause/resume over disabling an external scheduler. Use scheduler-level disables only as an emergency spend-stop or kill switch, since watchdogs and health checks may stay active while the workforce is intentionally asleep.
+
 ## Terminating Agents
 
 Termination is permanent and irreversible:

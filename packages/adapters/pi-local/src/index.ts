@@ -24,6 +24,7 @@ Core fields:
 - promptTemplate (string, optional): user prompt template passed via -p flag
 - model (string, required): Pi model id in provider/model format (for example xai/grok-4)
 - thinking (string, optional): thinking level (off, minimal, low, medium, high, xhigh)
+- paperclipApiKeyMode (string, optional): prefer_run_jwt (default) or prefer_explicit for legacy explicit key behavior
 - command (string, optional): defaults to "pi"
 - env (object, optional): KEY=VALUE environment variables
 
@@ -37,4 +38,5 @@ Notes:
 - Sessions are stored in ~/.pi/paperclips/ and resumed with --session.
 - All tools (read, bash, edit, write, grep, find, ls) are enabled by default.
 - Agent instructions are appended to Pi's system prompt via --append-system-prompt, while the user task is sent via -p.
+- Local adapter identity preflight verifies /api/agents/me before each run and fails fast on mismatch.
 `;

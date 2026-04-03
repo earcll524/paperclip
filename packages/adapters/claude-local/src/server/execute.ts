@@ -13,12 +13,18 @@ import {
   parseJson,
   buildPaperclipEnv,
   joinPromptSections,
+  normalizeAdapterEnvBindings,
+  resolvePaperclipApiKeyMode,
+  resolveAdapterEnvString,
+  buildExplicitPaperclipResumeKey,
+  applyPaperclipAuthPreference,
   redactEnvForLogs,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
   ensurePathInEnv,
   renderTemplate,
   runChildProcess,
+  verifyPaperclipAgentIdentity,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   parseClaudeStreamJson,
@@ -71,6 +77,7 @@ interface ClaudeExecutionInput {
   config: Record<string, unknown>;
   context: Record<string, unknown>;
   authToken?: string;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
 interface ClaudeRuntimeConfig {
@@ -79,6 +86,8 @@ interface ClaudeRuntimeConfig {
   workspaceId: string | null;
   workspaceRepoUrl: string | null;
   workspaceRepoRef: string | null;
+  paperclipApiKeyMode: "prefer_run_jwt" | "prefer_explicit";
+  explicitPaperclipResumeKey: string | null;
   env: Record<string, string>;
   timeoutSec: number;
   graceSec: number;
@@ -110,7 +119,7 @@ function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscri
 }
 
 async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<ClaudeRuntimeConfig> {
-  const { runId, agent, config, context, authToken } = input;
+  const { runId, agent, config, context, authToken, onLog } = input;
 
   const command = asString(config.command, "claude");
   const workspaceContext = parseObject(context.paperclipWorkspace);
@@ -146,8 +155,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
 
   const envConfig = parseObject(config.env);
+  const normalizedEnvConfig = normalizeAdapterEnvBindings(config.env);
   const hasExplicitApiKey =
-    typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
+    resolveAdapterEnvString(envConfig.PAPERCLIP_API_KEY).trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
 
@@ -233,13 +243,30 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env.PAPERCLIP_RUNTIME_PRIMARY_URL = runtimePrimaryUrl;
   }
 
-  for (const [key, value] of Object.entries(envConfig)) {
-    if (typeof value === "string") env[key] = value;
+  for (const [key, value] of Object.entries(normalizedEnvConfig)) {
+    env[key] = value;
   }
-
-  if (!hasExplicitApiKey && authToken) {
-    env.PAPERCLIP_API_KEY = authToken;
-  }
+  const paperclipApiKeyMode = resolvePaperclipApiKeyMode(config.paperclipApiKeyMode, "prefer_run_jwt");
+  await applyPaperclipAuthPreference({
+    env,
+    authToken,
+    hasExplicitApiKey,
+    paperclipApiKeyMode,
+    adapterLabel: "claude_local",
+    onLog,
+  });
+  const explicitPaperclipResumeKey = buildExplicitPaperclipResumeKey({
+    env,
+    paperclipApiKeyMode,
+    hasExplicitApiKey,
+  });
+  await verifyPaperclipAgentIdentity({
+    env,
+    expectedAgentId: agent.id,
+    expectedAgentName: agent.name,
+    adapterLabel: "claude_local",
+    onLog,
+  });
 
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   await ensureCommandResolvable(command, cwd, runtimeEnv);
@@ -258,6 +285,8 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     workspaceId,
     workspaceRepoUrl,
     workspaceRepoRef,
+    paperclipApiKeyMode,
+    explicitPaperclipResumeKey,
     env,
     timeoutSec,
     graceSec,
@@ -280,6 +309,7 @@ export async function runClaudeLogin(input: {
     config: input.config,
     context: input.context ?? {},
     authToken: input.authToken,
+    onLog,
   });
 
   const proc = await runChildProcess(input.runId, runtime.command, ["login"], {
@@ -328,6 +358,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     config,
     context,
     authToken,
+    onLog,
   });
   const {
     command,
@@ -335,11 +366,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     workspaceId,
     workspaceRepoUrl,
     workspaceRepoRef,
+    paperclipApiKeyMode,
+    explicitPaperclipResumeKey,
     env,
     timeoutSec,
     graceSec,
     extraArgs,
   } = runtimeConfig;
+  commandNotes.push(`paperclipApiKeyMode=${paperclipApiKeyMode}`);
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -363,14 +397,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+  const runtimeSessionResumeKey = asString(runtimeSessionParams.paperclipResumeKey, "");
   const canResumeSession =
     runtimeSessionId.length > 0 &&
-    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd));
+    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd)) &&
+    (!explicitPaperclipResumeKey || runtimeSessionResumeKey === explicitPaperclipResumeKey);
   const sessionId = canResumeSession ? runtimeSessionId : null;
   if (runtimeSessionId && !canResumeSession) {
+    const resumeReason =
+      explicitPaperclipResumeKey && runtimeSessionResumeKey !== explicitPaperclipResumeKey
+        ? `saved explicit auth identity "${runtimeSessionResumeKey || "missing"}" does not match current explicit auth identity`
+        : `saved cwd "${runtimeSessionCwd}" does not match "${cwd}"`;
     await onLog(
       "stderr",
-      `[paperclip] Claude session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${cwd}".\n`,
+      `[paperclip] Claude session "${runtimeSessionId}" will not be resumed because ${resumeReason}.\n`,
     );
   }
   const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
@@ -528,9 +568,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
     const resolvedSessionParams = resolvedSessionId
       ? ({
-        sessionId: resolvedSessionId,
-        cwd,
-        ...(workspaceId ? { workspaceId } : {}),
+      sessionId: resolvedSessionId,
+      cwd,
+      ...(explicitPaperclipResumeKey ? { paperclipResumeKey: explicitPaperclipResumeKey } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
         ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
         ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
       } as Record<string, unknown>)

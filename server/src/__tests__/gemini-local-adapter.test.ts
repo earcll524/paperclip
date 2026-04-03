@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { isGeminiUnknownSessionError, parseGeminiJsonl } from "@paperclipai/adapter-gemini-local/server";
+import {
+  detectGeminiCapacityExhausted,
+  isGeminiUnknownSessionError,
+  parseGeminiJsonl,
+} from "@paperclipai/adapter-gemini-local/server";
 import { parseGeminiStdoutLine } from "@paperclipai/adapter-gemini-local/ui";
 import { printGeminiStreamEvent } from "@paperclipai/adapter-gemini-local/cli";
 
@@ -76,6 +80,44 @@ describe("gemini_local stale session detection", () => {
   it("treats missing session messages as an unknown session error", () => {
     expect(isGeminiUnknownSessionError("", "unknown session id abc")).toBe(true);
     expect(isGeminiUnknownSessionError("", "checkpoint latest not found")).toBe(true);
+    expect(isGeminiUnknownSessionError("", 'Error resuming session: Invalid session identifier "abc".')).toBe(true);
+  });
+});
+
+describe("gemini_local capacity exhaustion detection", () => {
+  it("detects Gemini preview-capacity failures", () => {
+    expect(
+      detectGeminiCapacityExhausted({
+        parsed: {
+          status: "RESOURCE_EXHAUSTED",
+          error: "No capacity available for model gemini-3-flash-preview on the server",
+          errors: [{ message: "No capacity available for model gemini-3-flash-preview on the server" }],
+        },
+        stdout: "",
+        stderr: "",
+      }).capacityExhausted,
+    ).toBe(true);
+
+    expect(
+      detectGeminiCapacityExhausted({
+        parsed: null,
+        stdout: "",
+        stderr: "MODEL_CAPACITY_EXHAUSTED for gemini-3-flash-preview",
+      }).capacityExhausted,
+    ).toBe(true);
+  });
+
+  it("does not treat generic 429s as capacity exhaustion without Gemini markers", () => {
+    expect(
+      detectGeminiCapacityExhausted({
+        parsed: {
+          status: "RATE_LIMIT_EXCEEDED",
+          error: "HTTP 429 Too Many Requests",
+        },
+        stdout: "",
+        stderr: "Attempt 3 failed with status 429. Retrying with backoff...",
+      }).capacityExhausted,
+    ).toBe(false);
   });
 });
 

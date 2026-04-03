@@ -9,6 +9,11 @@ import {
   asStringArray,
   parseObject,
   buildPaperclipEnv,
+  normalizeAdapterEnvBindings,
+  resolvePaperclipApiKeyMode,
+  resolveAdapterEnvString,
+  buildExplicitPaperclipResumeKey,
+  applyPaperclipAuthPreference,
   redactEnvForLogs,
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
@@ -19,6 +24,7 @@ import {
   renderTemplate,
   joinPromptSections,
   runChildProcess,
+  verifyPaperclipAgentIdentity,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "../index.js";
 import { parseCursorJsonl, isCursorUnknownSessionError } from "./parse.js";
@@ -182,8 +188,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   await ensureCursorSkillsInjected(onLog);
 
   const envConfig = parseObject(config.env);
+  const normalizedEnvConfig = normalizeAdapterEnvBindings(config.env);
   const hasExplicitApiKey =
-    typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
+    resolveAdapterEnvString(envConfig.PAPERCLIP_API_KEY).trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
   const wakeTaskId =
@@ -248,12 +255,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (workspaceHints.length > 0) {
     env.PAPERCLIP_WORKSPACES_JSON = JSON.stringify(workspaceHints);
   }
-  for (const [k, v] of Object.entries(envConfig)) {
-    if (typeof v === "string") env[k] = v;
+  for (const [k, v] of Object.entries(normalizedEnvConfig)) {
+    env[k] = v;
   }
-  if (!hasExplicitApiKey && authToken) {
-    env.PAPERCLIP_API_KEY = authToken;
-  }
+  const paperclipApiKeyMode = resolvePaperclipApiKeyMode(config.paperclipApiKeyMode, "prefer_run_jwt");
+  await applyPaperclipAuthPreference({
+    env,
+    authToken,
+    hasExplicitApiKey,
+    paperclipApiKeyMode,
+    adapterLabel: "cursor",
+    onLog,
+  });
+  const explicitPaperclipResumeKey = buildExplicitPaperclipResumeKey({
+    env,
+    paperclipApiKeyMode,
+    hasExplicitApiKey,
+  });
+  await verifyPaperclipAgentIdentity({
+    env,
+    expectedAgentId: agent.id,
+    expectedAgentName: agent.name,
+    adapterLabel: "cursor",
+    onLog,
+  });
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -275,14 +300,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+  const runtimeSessionResumeKey = asString(runtimeSessionParams.paperclipResumeKey, "");
   const canResumeSession =
     runtimeSessionId.length > 0 &&
-    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd));
+    (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(cwd)) &&
+    (!explicitPaperclipResumeKey || runtimeSessionResumeKey === explicitPaperclipResumeKey);
   const sessionId = canResumeSession ? runtimeSessionId : null;
   if (runtimeSessionId && !canResumeSession) {
+    const resumeReason =
+      explicitPaperclipResumeKey && runtimeSessionResumeKey !== explicitPaperclipResumeKey
+        ? `saved explicit auth identity "${runtimeSessionResumeKey || "missing"}" does not match current explicit auth identity`
+        : `saved cwd "${runtimeSessionCwd}" does not match "${cwd}"`;
     await onLog(
       "stderr",
-      `[paperclip] Cursor session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${cwd}".\n`,
+      `[paperclip] Cursor session "${runtimeSessionId}" will not be resumed because ${resumeReason}.\n`,
     );
   }
 
@@ -315,6 +346,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (autoTrustEnabled) {
       notes.push("Auto-added --yolo to bypass interactive prompts.");
     }
+    notes.push(`paperclipApiKeyMode=${paperclipApiKeyMode}`);
     notes.push("Prompt is piped to Cursor via stdin.");
     if (!instructionsFilePath) return notes;
     if (instructionsPrefix.length > 0) {
@@ -463,9 +495,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const resolvedSessionId = attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null;
     const resolvedSessionParams = resolvedSessionId
       ? ({
-          sessionId: resolvedSessionId,
-          cwd,
-          ...(workspaceId ? { workspaceId } : {}),
+      sessionId: resolvedSessionId,
+      cwd,
+      ...(explicitPaperclipResumeKey ? { paperclipResumeKey: explicitPaperclipResumeKey } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
           ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)
